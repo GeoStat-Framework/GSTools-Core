@@ -44,8 +44,14 @@ jobs:
     needs: [check]
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        target: [x86_64, i686]
+        include:
+          - target: x86_64
+            manylinux: auto
+          # The CentOS 7 i686 image relies on the retired package repositories.
+          - target: i686
+            manylinux: "2_28"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -56,7 +62,7 @@ jobs:
         uses: messense/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          manylinux: auto
+          manylinux: ${{ matrix.manylinux }}
           args: --release --out dist
       - name: Install built wheel
         if: matrix.target == 'x86_64'
