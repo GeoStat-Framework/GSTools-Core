@@ -1,106 +1,146 @@
 use super::distance::{
-    categorical_candidate_distance, categorical_masked_candidate_distance,
-    categorical_penalty_candidate_distance, continuous_candidate_distance,
-    variation_candidate_distance,
+    categorical_candidate_distance, categorical_penalty_candidate_distance,
+    continuous_candidate_distance, variation_candidate_distance, with_ti_row, EventView, TiRow,
 };
-use ndarray::{s, Array1, ArrayView1, ArrayView2};
+use ndarray::ArrayView1;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-/// Scan candidate anchors for one categorical data event.
-///
-/// The search walks the window from the given start, wrapping at its end.
-///
-/// # Arguments
-///
-/// * `lo` – Lower-left anchor of the TI search window (TI coordinates), shape `(dim,)`.
-/// * `win_shape` – Search window shape, shape `(dim,)`.
-/// * `start` – Flat index into the window to start scanning from.
-///   The engine derives this offset from the preassigned per-node draw.
-/// * `max_scan` – Maximum candidates to evaluate, capped to the window size.
-/// * `threshold` – DSBC: `0` (accept a zero-distance match early);
-///   DS: `> 0` (accept first `d < threshold`).
-/// * `de_sim` – Data-event categorical values at the sim node, shape `(n,)`.
-/// * `ti_flat` – Flattened TI (categories as `f64`), shape `(ti_size,)`.
-/// * `ti_strides` – C-order strides into the TI, shape `(dim,)`.
-/// * `lag_flat` – Flat lag offsets, shape `(n,)`.
-/// * `node_weights` – Precomputed weights, shape `(n,)`.
-///
-/// # Returns
-///
-/// `Some(coords)` where `coords` has shape `(dim,)` with the TI coordinates of the
-/// best-match anchor, or `None` for an empty/zero-sized window, a zero scan
-/// budget, or when every visited candidate has `f64::INFINITY` distance.
-#[allow(clippy::too_many_arguments)]
-pub fn scan_node_categorical(
-    lo: ArrayView1<'_, i64>,
-    win_shape: ArrayView1<'_, i64>,
-    start: usize,
-    max_scan: usize,
-    threshold: f64,
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    ti_strides: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-) -> Option<Array1<i64>> {
-    let dim = lo.len();
-    // A degenerate or empty window would abort on `% win_size` or
-    // `dim - 1`; return "no match" instead.
-    if dim == 0 {
-        return None;
+fn sequential_position(start: usize, k: usize, size: usize) -> usize {
+    let room = size - start;
+    if k >= room {
+        k - room
+    } else {
+        start + k
     }
-    let win_shape_u: Vec<usize> = win_shape.iter().map(|&s| s as usize).collect();
-    let win_size: usize = win_shape_u.iter().product();
-    if win_size == 0 {
-        return None;
-    }
-
-    // C-order strides into the window (not the TI)
-    let mut win_strides = vec![1usize; dim];
-    for d in (0..dim - 1).rev() {
-        win_strides[d] = win_strides[d + 1] * win_shape_u[d + 1];
-    }
-
-    let dsbc = threshold <= 0.0;
-    let mut best_d = f64::INFINITY;
-    let mut best_coords: Option<Array1<i64>> = None;
-
-    for k in 0..max_scan.min(win_size) {
-        let pos = ((start % win_size) + k) % win_size;
-        // Decode flat window position into dim-D TI coordinates
-        let mut coords = Array1::<i64>::zeros(dim);
-        let mut rem = pos;
-        for d in 0..dim {
-            let c = (rem / win_strides[d]) as i64;
-            coords[d] = lo[d] + c;
-            rem %= win_strides[d];
-        }
-        // Flat base index in TI for this candidate anchor
-        let base: i64 = coords
-            .iter()
-            .zip(ti_strides.iter())
-            .map(|(&c, &s)| c * s)
-            .sum();
-
-        // Weighted categorical distance for this candidate
-        let d = categorical_candidate_distance(base, de_sim, ti_flat, lag_flat, node_weights);
-
-        // DSBC: accept exact match immediately; DS: accept first under threshold
-        if (dsbc && d == 0.0) || (!dsbc && d < threshold) {
-            return Some(coords);
-        }
-        if d < best_d {
-            best_d = d;
-            best_coords = Some(coords);
-        }
-    }
-    best_coords
 }
 
-const METRIC_CATEGORICAL: i64 = 0;
-const METRIC_LP: i64 = 1;
-const METRIC_VARIATION: i64 = 2;
-const METRIC_CATEGORICAL_PENALTY: i64 = 3;
+/// Metric applied to a variable's event.
+#[derive(Clone, Copy)]
+pub enum Metric {
+    /// Weighted categorical mismatch.
+    Categorical,
+    /// Normalized continuous Lp distance.
+    Lp {
+        /// Positive exponent.
+        p: f64,
+    },
+    /// Common-support mean-centered distance.
+    Variation {
+        /// Positive exponent.
+        p: f64,
+    },
+    /// Weighted categorical mismatch using a packed penalty matrix.
+    CategoricalPenalty {
+        /// Start of the row-major matrix.
+        offset: usize,
+        /// Number of categories in the square matrix.
+        ncat: usize,
+    },
+}
+
+/// One variable's event, scored against its TI row at every candidate.
+pub(crate) struct PreparedEvent<'a> {
+    pub(crate) ti: TiRow<'a>,
+    pub(crate) event: EventView<'a>,
+    pub(crate) variable_weight: f64,
+    pub(crate) metric: Metric,
+    pub(crate) masked: bool,
+    pub(crate) range: f64,
+}
+
+/// Candidate order and search budget for one scan.
+#[derive(Clone, Copy)]
+pub(crate) struct ScanOrder {
+    /// Starting window index for sequential traversal.
+    pub(crate) start: usize,
+    /// Maximum candidates visited.
+    pub(crate) budget: usize,
+    /// Zero for best-candidate search with exact-match early exit.
+    pub(crate) threshold: f64,
+    /// Whether to sample a random prefix.
+    pub(crate) random: bool,
+    /// Seed for random candidate order.
+    pub(crate) seed: u64,
+}
+
+/// Box of candidate centres in TI coordinates, enumerated in C order.
+pub(crate) struct ScanWindow<'a> {
+    lo: ArrayView1<'a, i64>,
+    ti_strides: ArrayView1<'a, i64>,
+    strides: Vec<usize>,
+    size: usize,
+}
+
+impl<'a> ScanWindow<'a> {
+    /// Returns `None` for an empty window or one whose size overflows `usize`.
+    /// The caller guarantees that every centre lies inside the TI.
+    pub(crate) fn new(
+        lo: ArrayView1<'a, i64>,
+        shape: ArrayView1<'_, i64>,
+        ti_strides: ArrayView1<'a, i64>,
+    ) -> Option<Self> {
+        let dim = lo.len();
+        if dim == 0 || shape.len() != dim || ti_strides.len() != dim {
+            return None;
+        }
+        let shape = shape
+            .iter()
+            .map(|&extent| usize::try_from(extent).ok())
+            .collect::<Option<Vec<usize>>>()?;
+        let size = shape
+            .iter()
+            .try_fold(1_usize, |size, &extent| size.checked_mul(extent))?;
+        if size == 0 {
+            return None;
+        }
+        let mut strides = vec![1; dim];
+        for axis in (0..dim - 1).rev() {
+            strides[axis] = strides[axis + 1] * shape[axis + 1];
+        }
+        Some(Self {
+            lo,
+            ti_strides,
+            strides,
+            size,
+        })
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+
+    fn coordinates(&self, mut position: usize) -> impl Iterator<Item = i64> + '_ {
+        self.strides
+            .iter()
+            .zip(self.lo.iter())
+            .map(move |(&stride, &lo)| {
+                let local = position / stride;
+                position %= stride;
+                lo + local as i64
+            })
+    }
+
+    fn flat_base(&self, position: usize) -> i64 {
+        self.coordinates(position)
+            .zip(self.ti_strides.iter())
+            .map(|(coordinate, &stride)| coordinate * stride)
+            .sum()
+    }
+}
+
+pub(crate) struct ScanAnchor {
+    /// Flat TI index of the winning candidate centre.
+    pub(crate) flat: usize,
+}
+
+pub(crate) fn penalty_slice(view: ArrayView1<'_, f64>) -> Cow<'_, [f64]> {
+    // Strided views must be copied in logical row-major order.
+    match view.to_slice() {
+        Some(slice) => Cow::Borrowed(slice),
+        None => Cow::Owned(view.to_vec()),
+    }
+}
 
 /// One step of a SplitMix64 PRNG; good avalanche, no low-bit structure.
 #[inline]
@@ -161,238 +201,278 @@ fn random_scan_positions(win_size: usize, scan_seed: u64, count: usize) -> Vec<u
     out
 }
 
-/// Full serial DSBC/DS scan for one node with any supported variable mixture.
-///
-/// Candidate order, threshold acceptance, first-in-scan-order tie handling,
-/// masked support, multivariate weighting, and target-centre exclusion are
-/// evaluated inside Rust. This raw helper accepts prepared events. The production
-/// engine also owns event gathering, fallback selection, value retrieval,
-/// variation mean shifting, and simulation-grid writes; Python supplies run
-/// controls, geometry and pre-generated random draws.
-///
-/// Per-variable events are stored in concatenated one-dimensional arrays.
-/// `event_offsets[v]..event_offsets[v + 1]` selects variable `v` in
-/// `de_sim`, `lag_flat`, and `node_weights`. `metric_kinds` uses `0` for
-/// categorical, `1` for continuous Lp, `2` for variation distance, and `3` for
-/// categorical with a per-variable penalty matrix.
-///
-/// # Arguments
-///
-/// * `lo` – Lower-left TI coordinate of the common search window, shape `(dim,)`.
-/// * `win_shape` – Common search-window shape, shape `(dim,)`.
-/// * `start` – First flat C-order position in the search window.
-/// * `max_scan` – Maximum candidates to visit, capped to the window size.
-/// * `threshold` – DSBC when zero; otherwise strict DS acceptance `d < threshold`.
-/// * `ti_flat` – All TI variables as contiguous rows, shape `(n_variables, ti_size)`.
-/// * `ti_strides` – C-order strides of the shared TI shape, shape `(dim,)`.
-/// * `active_ti_rows` – TI row index for every active event variable, shape `(v,)`.
-/// * `event_offsets` – Offsets into concatenated event arrays, shape `(v + 1,)`.
-/// * `de_sim` – Concatenated simulation-grid event values.
-/// * `lag_flat` – Concatenated flat TI lag offsets.
-/// * `node_weights` – Concatenated normalized event-node weights.
-/// * `variable_weights` – Global variable weights for the active variables.
-/// * `metric_kinds` – Metric code per active variable (`0`, `1`, `2`, or `3`).
-/// * `has_nan` – Nonzero when the active TI variable uses masked semantics.
-/// * `d_max` – Continuous normalization range per active variable.
-/// * `p_norm` – Lp or variation exponent per active variable.
-/// * `random_scan` – When true, visit a bounded, distinct, node-local random
-///   candidate prefix instead of the sequential wrap-around order.
-/// * `scan_seed` – Node-local seed for the random-scan prefix.
-/// * `penalty_flat` – Concatenated row-major `C x C` penalty matrices for the
-///   penalty (`metric_kind == 3`) variables.
-/// * `penalty_offsets` – Start offset into `penalty_flat` per active variable.
-/// * `penalty_ncat` – Category count `C` per active variable (`0` when unused).
-/// * `target_ti_rows` – TI rows whose candidate-centre values will be copied.
-/// * `check_centers` – Whether target centres must all be finite.
-///
-/// # Returns
-///
-/// The first accepted or best TI anchor in scan order. Returns `None` when no
-/// candidate has a selectable distance, including an all-invalid masked
-/// window.
-#[allow(clippy::too_many_arguments)]
-pub fn scan_node(
-    lo: ArrayView1<'_, i64>,
-    win_shape: ArrayView1<'_, i64>,
-    start: usize,
-    max_scan: usize,
-    threshold: f64,
-    ti_flat: ArrayView2<'_, f64>,
-    ti_strides: ArrayView1<'_, i64>,
-    active_ti_rows: ArrayView1<'_, i64>,
-    event_offsets: ArrayView1<'_, i64>,
-    de_sim: ArrayView1<'_, f64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-    variable_weights: ArrayView1<'_, f64>,
-    metric_kinds: ArrayView1<'_, i64>,
-    has_nan: ArrayView1<'_, u8>,
-    d_max: ArrayView1<'_, f64>,
-    p_norm: ArrayView1<'_, f64>,
-    random_scan: bool,
-    scan_seed: u64,
-    penalty_flat: ArrayView1<'_, f64>,
-    penalty_offsets: ArrayView1<'_, i64>,
-    penalty_ncat: ArrayView1<'_, i64>,
-    target_ti_rows: ArrayView1<'_, i64>,
-    check_centers: bool,
-) -> Option<Array1<i64>> {
-    let dim = lo.len();
-    // Reject a degenerate or empty window before any `% win_size`
-    // (division by zero) or `dim - 1` (underflow) can abort the process.
-    if dim == 0 {
-        return None;
-    }
-    let win_shape_u: Vec<usize> = win_shape.iter().map(|&size| size as usize).collect();
-    let win_size: usize = win_shape_u.iter().product();
-    if win_size == 0 {
-        return None;
-    }
-    let mut win_strides = vec![1_usize; dim];
-    for axis in (0..dim - 1).rev() {
-        win_strides[axis] = win_strides[axis + 1] * win_shape_u[axis + 1];
-    }
-
-    let dsbc = threshold <= 0.0;
-    let active_weight_total: f64 = variable_weights.sum();
-    // Copy to an owned buffer so a non-contiguous (strided) penalty array does
-    // not abort via `.as_slice().expect(...)`; the matrix is tiny.
-    let penalty_owned = penalty_flat.to_vec();
-    let penalty_all = penalty_owned.as_slice();
-    // Every active penalty variable's CxC block must fit the supplied buffer.
-    for variable in 0..active_ti_rows.len() {
-        if metric_kinds[variable] == METRIC_CATEGORICAL_PENALTY {
-            let ncat = penalty_ncat[variable] as usize;
-            let needed =
-                (penalty_offsets[variable] as usize).saturating_add(ncat.saturating_mul(ncat));
-            if needed > penalty_all.len() {
-                return None;
+/// Unweighted distance of one variable's event at candidate centre `base`.
+#[inline(always)]
+fn variable_distance(event: &PreparedEvent<'_>, base: i64, penalty: &[f64]) -> f64 {
+    #[cfg(test)]
+    tests::SCORED.with(|count| count.set(count.get() + 1));
+    let PreparedEvent {
+        ti,
+        event,
+        metric,
+        masked,
+        range,
+        ..
+    } = *event;
+    with_ti_row!(
+        ti,
+        row,
+        match metric {
+            Metric::Categorical => categorical_candidate_distance(base, event, row, masked),
+            Metric::CategoricalPenalty { offset, ncat } => {
+                categorical_penalty_candidate_distance(
+                    base, event, row, penalty, offset, ncat, masked,
+                )
+            }
+            Metric::Lp { p } => continuous_candidate_distance(base, event, row, range, p, masked),
+            Metric::Variation { p } => {
+                variation_candidate_distance(base, event, row, range, p, masked)
             }
         }
-    }
-    let mut best_distance = f64::INFINITY;
-    let mut best_coords: Option<Vec<i64>> = None;
+    )
+}
 
-    let max_scan = max_scan.min(win_size);
+/// Divide a combined distance by the active weight total when it lies in
+/// `(0, 1)`; otherwise return it unchanged.
+#[inline(always)]
+fn normalize(distance: f64, active_weight_total: f64) -> f64 {
+    if active_weight_total > 0.0 && active_weight_total < 1.0 {
+        distance / active_weight_total
+    } else {
+        distance
+    }
+}
+
+/// Scan candidate centres in order and return the selected anchor.
+///
+/// With a positive threshold the first candidate below it is accepted;
+/// otherwise a zero distance is accepted at once. Without acceptance the
+/// first minimum in scan order wins. Candidates with NaN distance are never
+/// selected.
+pub(crate) fn scan_prepared(
+    window: &ScanWindow<'_>,
+    events: &[PreparedEvent<'_>],
+    order: &ScanOrder,
+    penalty: &[f64],
+    active_weight_total: f64,
+    center_is_eligible: impl Fn(usize) -> bool,
+) -> Option<ScanAnchor> {
+    let win_size = window.size;
+    let dsbc = order.threshold <= 0.0;
+    let mut best_distance = f64::INFINITY;
+    let mut best_anchor = None;
+    let max_scan = order.budget.min(win_size);
 
     // Random scan: effective-budget distinct positions, capped to the window,
     // in a node-local order keyed on this node's seed.
-    let random_positions = if random_scan {
-        random_scan_positions(win_size, scan_seed, max_scan)
+    let random_positions = if order.random {
+        random_scan_positions(win_size, order.seed, max_scan)
     } else {
         Vec::new()
     };
 
-    // scan_index indexes random_positions in random mode and drives the
-    // wrap-around walk in sequential mode, so the range loop is intentional.
-    #[allow(clippy::needless_range_loop)]
-    for scan_index in 0..max_scan {
-        let position = if random_scan {
-            random_positions[scan_index]
-        } else {
-            ((start % win_size) + scan_index) % win_size
-        };
-        let mut coords = vec![0_i64; dim];
-        let mut remainder = position;
-        for axis in 0..dim {
-            let local = remainder / win_strides[axis];
-            coords[axis] = lo[axis] + local as i64;
-            remainder %= win_strides[axis];
-        }
-        let base: i64 = coords
-            .iter()
-            .zip(ti_strides.iter())
-            .map(|(&coordinate, &stride)| coordinate * stride)
-            .sum();
-
-        if check_centers
-            && target_ti_rows
-                .iter()
-                .any(|&row| !ti_flat[(row as usize, base as usize)].is_finite())
-        {
+    let start = order.start % win_size;
+    // Without a random prefix, traverse sequentially from `start` and wrap.
+    let sequential_count = if order.random { 0 } else { max_scan };
+    let positions = random_positions.into_iter().chain(
+        (0..sequential_count).map(|scan_index| sequential_position(start, scan_index, win_size)),
+    );
+    for position in positions {
+        let base = window.flat_base(position);
+        if !center_is_eligible(base as usize) {
             continue;
         }
 
+        // Remaining terms are nonnegative (or NaN, which is never selected),
+        // so a normalized prefix that cannot beat the incumbent or the
+        // threshold rules the candidate out without scoring the rest.
+        let (leading, last) = match events.split_last() {
+            Some((last, leading)) => (leading, Some(last)),
+            None => (events, None),
+        };
+        let bound = best_distance.max(order.threshold);
         let mut distance = 0.0_f64;
-        for variable in 0..active_ti_rows.len() {
-            // Skip zero-weight variables before evaluating the metric: an
-            // all-undefined masked event returns +inf, and 0 * inf is
-            // NaN, which would poison the best-candidate/threshold comparison.
-            if variable_weights[variable] == 0.0 {
-                continue;
+        let mut rejected = false;
+        for event in leading {
+            distance += event.variable_weight * variable_distance(event, base, penalty);
+            let lower = normalize(distance, active_weight_total);
+            if lower.is_finite() && lower >= bound {
+                rejected = true;
+                break;
             }
-            let event_start = event_offsets[variable] as usize;
-            let event_end = event_offsets[variable + 1] as usize;
-            let de_var = de_sim.slice(s![event_start..event_end]);
-            let lag_var = lag_flat.slice(s![event_start..event_end]);
-            let weight_var = node_weights.slice(s![event_start..event_end]);
-            let ti_var = ti_flat.row(active_ti_rows[variable] as usize);
-            let masked = has_nan[variable] != 0;
-            let variable_distance = match metric_kinds[variable] {
-                METRIC_CATEGORICAL => {
-                    if masked {
-                        categorical_masked_candidate_distance(
-                            base, de_var, ti_var, lag_var, weight_var,
-                        )
-                    } else {
-                        categorical_candidate_distance(base, de_var, ti_var, lag_var, weight_var)
-                    }
-                }
-                METRIC_CATEGORICAL_PENALTY => categorical_penalty_candidate_distance(
-                    base,
-                    de_var,
-                    ti_var,
-                    lag_var,
-                    weight_var,
-                    penalty_all,
-                    penalty_offsets[variable] as usize,
-                    penalty_ncat[variable] as usize,
-                    masked,
-                ),
-                METRIC_LP => continuous_candidate_distance::<false>(
-                    base,
-                    de_var,
-                    ti_var,
-                    lag_var,
-                    weight_var,
-                    d_max[variable],
-                    p_norm[variable],
-                    masked,
-                ),
-                METRIC_VARIATION => variation_candidate_distance(
-                    base,
-                    de_var,
-                    ti_var,
-                    lag_var,
-                    weight_var,
-                    d_max[variable],
-                    p_norm[variable],
-                    masked,
-                ),
-                _ => f64::INFINITY,
-            };
-            distance += variable_weights[variable] * variable_distance;
         }
-        if active_weight_total > 0.0 && active_weight_total < 1.0 {
-            distance /= active_weight_total;
+        if rejected {
+            continue;
         }
+        if let Some(last) = last {
+            distance += last.variable_weight * variable_distance(last, base, penalty);
+        }
+        let distance = normalize(distance, active_weight_total);
 
-        if (dsbc && distance <= 0.0) || (!dsbc && distance < threshold) {
-            return Some(Array1::from_vec(coords));
+        if (dsbc && distance <= 0.0) || (!dsbc && distance < order.threshold) {
+            return Some(ScanAnchor {
+                flat: base as usize,
+            });
         }
         if distance < best_distance {
             best_distance = distance;
-            best_coords = Some(coords);
+            best_anchor = Some(ScanAnchor {
+                flat: base as usize,
+            });
         }
     }
-
-    best_coords.map(Array1::from_vec)
+    best_anchor
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::array;
+    use ndarray::{array, Array2};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Variable distances evaluated on this thread.
+        pub(super) static SCORED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Scanner without early rejection: score every eligible candidate fully.
+    fn reference_scan(
+        window: &ScanWindow<'_>,
+        events: &[PreparedEvent<'_>],
+        order: &ScanOrder,
+        penalty: &[f64],
+        total: f64,
+    ) -> Option<usize> {
+        let size = window.size();
+        let count = order.budget.min(size);
+        let positions: Vec<usize> = if order.random {
+            random_scan_positions(size, order.seed, count)
+        } else {
+            (0..count)
+                .map(|k| sequential_position(order.start % size, k, size))
+                .collect()
+        };
+        let mut best = (f64::INFINITY, None);
+        for position in positions {
+            let base = window.flat_base(position);
+            let mut distance = 0.0_f64;
+            for event in events {
+                distance += event.variable_weight * variable_distance(event, base, penalty);
+            }
+            let distance = normalize(distance, total);
+            if (order.threshold <= 0.0 && distance <= 0.0)
+                || (order.threshold > 0.0 && distance < order.threshold)
+            {
+                return Some(base as usize);
+            }
+            if distance < best.0 {
+                best = (distance, Some(base as usize));
+            }
+        }
+        best.1
+    }
+
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    #[test]
+    fn early_rejection_selects_the_unpruned_anchor() {
+        let mut state = 3_u64;
+        let mut scored = (0_usize, 0_usize);
+        for case in 0..3000 {
+            let size = 24_usize;
+            let variables = 2 + (lcg(&mut state) % 3) as usize;
+            let extreme = case % 17 == 0;
+            let ti = Array2::from_shape_fn((variables, size + 4), |(v, i)| {
+                let value = (lcg(&mut state) % 4) as f64;
+                if v == 1 && case % 5 == 0 && i % 7 == 3 {
+                    f64::NAN
+                } else if extreme && v > 0 {
+                    value * 8.0e307
+                } else {
+                    value
+                }
+            });
+            let lags: Vec<Vec<i64>> = (0..variables)
+                .map(|_| (0..1 + lcg(&mut state) % 4).map(|k| k as i64).collect())
+                .collect();
+            let values: Vec<Vec<f64>> = lags
+                .iter()
+                .map(|l| l.iter().map(|_| (lcg(&mut state) % 4) as f64).collect())
+                .collect();
+            let weights: Vec<Vec<f64>> = lags
+                .iter()
+                .map(|l| {
+                    let raw: Vec<f64> = l.iter().map(|_| (lcg(&mut state) % 3) as f64).collect();
+                    let sum: f64 = raw.iter().sum();
+                    raw.iter()
+                        .map(|w| if sum > 0.0 { w / sum } else { 0.0 })
+                        .collect()
+                })
+                .collect();
+            let penalty = [
+                0.0, 0.25, 0.5, 1.0, 0.75, 0.0, 0.5, 0.25, 0.5, 0.125, 0.0, 1.0, 0.0, 1.0, 0.5, 0.0,
+            ];
+            let variable_weights: Vec<f64> = (0..variables)
+                .map(|_| [0.0, 0.1, 0.25, 0.4, 1.0][(lcg(&mut state) % 5) as usize])
+                .collect();
+            let events: Vec<_> = (0..variables)
+                .filter(|&v| variable_weights[v] != 0.0)
+                .map(|v| PreparedEvent {
+                    ti: TiRow::new(ti.row(v)),
+                    event: EventView {
+                        values: ArrayView1::from(values[v].as_slice()),
+                        lags: ArrayView1::from(lags[v].as_slice()),
+                        weights: ArrayView1::from(weights[v].as_slice()),
+                    },
+                    variable_weight: variable_weights[v],
+                    metric: match (v + case) % 5 {
+                        0 => Metric::Categorical,
+                        1 => Metric::Lp { p: 1.0 },
+                        2 => Metric::Lp { p: 2.5 },
+                        3 => Metric::Variation { p: 2.0 },
+                        _ => Metric::CategoricalPenalty { offset: 0, ncat: 4 },
+                    },
+                    masked: v == 1 && case % 5 == 0,
+                    range: 3.0,
+                })
+                .collect();
+            let total = ndarray::Array1::from_iter(events.iter().map(|e| e.variable_weight)).sum();
+            let (lo, shape, strides) = (array![0_i64], array![size as i64], array![1_i64]);
+            let window = ScanWindow::new(lo.view(), shape.view(), strides.view()).unwrap();
+            // Thresholds include exact candidate distances and their neighbours.
+            let threshold = match case % 6 {
+                0 | 1 => 0.0,
+                2 => 0.25,
+                3 => f64::from_bits(0.25_f64.to_bits() + 1),
+                4 => f64::from_bits(0.5_f64.to_bits() - 1),
+                _ => 0.5,
+            };
+            let order = ScanOrder {
+                start: (lcg(&mut state) % size as u64) as usize,
+                budget: 1 + (lcg(&mut state) % (size as u64 + 3)) as usize,
+                threshold,
+                random: case % 3 == 0,
+                seed: lcg(&mut state),
+            };
+            SCORED.with(|count| count.set(0));
+            let expected = reference_scan(&window, &events, &order, &penalty, total);
+            let full = SCORED.with(Cell::get);
+            SCORED.with(|count| count.set(0));
+            let got = scan_prepared(&window, &events, &order, &penalty, total, |_| true)
+                .map(|anchor| anchor.flat);
+            let pruned = SCORED.with(Cell::get);
+            assert_eq!(got, expected, "case {case}");
+            assert!(pruned <= full);
+            scored = (scored.0 + full, scored.1 + pruned);
+        }
+        // Early rejection must actually skip work on these multivariate scans.
+        assert!(scored.1 < scored.0, "{scored:?}");
+    }
 
     #[test]
     fn sampler_prefixes_cover_permutations_and_cap_budgets() {
@@ -495,434 +575,154 @@ mod tests {
         assert_eq!(firsts, HashSet::from([0, 1, 2, 3]));
     }
 
+    /// One variable's event for a test scan over a one-dimensional TI.
+    struct Var<'a> {
+        row: usize,
+        values: &'a [f64],
+        lags: &'a [i64],
+        weights: &'a [f64],
+        weight: f64,
+        metric: Metric,
+        masked: bool,
+        range: f64,
+    }
+
+    impl<'a> Var<'a> {
+        fn new(row: usize, values: &'a [f64], lags: &'a [i64], weights: &'a [f64]) -> Self {
+            Self {
+                row,
+                values,
+                lags,
+                weights,
+                weight: 1.0,
+                metric: Metric::Categorical,
+                masked: false,
+                range: 1.0,
+            }
+        }
+    }
+
+    /// Scan window positions `0..size` and return the winning flat centre.
+    /// With `targets`, centres need finite values in those TI rows.
+    fn scan(
+        ti: &Array2<f64>,
+        size: i64,
+        vars: &[Var<'_>],
+        order: (usize, usize, f64),
+        targets: Option<&[usize]>,
+    ) -> Option<usize> {
+        let (lo, shape, strides) = (array![0_i64], array![size], array![1_i64]);
+        let window = ScanWindow::new(lo.view(), shape.view(), strides.view()).unwrap();
+        let total = ndarray::Array1::from_iter(vars.iter().map(|var| var.weight)).sum();
+        let events: Vec<_> = vars
+            .iter()
+            .filter(|var| var.weight != 0.0)
+            .map(|var| PreparedEvent {
+                ti: TiRow::new(ti.row(var.row)),
+                event: EventView {
+                    values: ArrayView1::from(var.values),
+                    lags: ArrayView1::from(var.lags),
+                    weights: ArrayView1::from(var.weights),
+                },
+                variable_weight: var.weight,
+                metric: var.metric,
+                masked: var.masked,
+                range: var.range,
+            })
+            .collect();
+        let (start, budget, threshold) = order;
+        let order = ScanOrder {
+            start,
+            budget,
+            threshold,
+            random: false,
+            seed: 0,
+        };
+        scan_prepared(&window, &events, &order, &[], total, |base| {
+            targets.is_none_or(|rows| rows.iter().all(|&row| ti[(row, base)].is_finite()))
+        })
+        .map(|anchor| anchor.flat)
+    }
+
     #[test]
     fn full_scan_multivariate_uses_one_shared_anchor() {
-        let lo = array![0_i64];
-        let win_shape = array![4_i64];
-        let ti_flat = array![[0.0_f64, 1.0, 1.0, 0.0], [0.0_f64, 9.0, 2.0, 5.0],];
-        let ti_strides = array![1_i64];
-        let active_rows = array![0_i64, 1_i64];
-        let offsets = array![0_i64, 1_i64, 2_i64];
-        let de_sim = array![1.0_f64, 2.0_f64];
-        let lag_flat = array![0_i64, 0_i64];
-        let node_weights = array![1.0_f64, 1.0_f64];
-        let variable_weights = array![0.5_f64, 0.5_f64];
-        let metric_kinds = array![METRIC_CATEGORICAL, METRIC_LP];
-        let has_nan = array![0_u8, 0_u8];
-        let d_max = array![1.0_f64, 10.0_f64];
-        let p_norm = array![1.0_f64, 1.0_f64];
-        let target_rows = array![0_i64, 1_i64];
-
-        let result = scan_node(
-            lo.view(),
-            win_shape.view(),
-            0,
-            4,
-            0.0,
-            ti_flat.view(),
-            ti_strides.view(),
-            active_rows.view(),
-            offsets.view(),
-            de_sim.view(),
-            lag_flat.view(),
-            node_weights.view(),
-            variable_weights.view(),
-            metric_kinds.view(),
-            has_nan.view(),
-            d_max.view(),
-            p_norm.view(),
-            false,
-            0,
-            Array1::<f64>::zeros(0).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            target_rows.view(),
-            false,
-        )
-        .unwrap();
-        assert_eq!(result, array![2_i64]);
+        let ti = array![[0.0, 1.0, 1.0, 0.0], [0.0, 9.0, 2.0, 5.0]];
+        let vars = [
+            Var {
+                weight: 0.5,
+                ..Var::new(0, &[1.0], &[0], &[1.0])
+            },
+            Var {
+                weight: 0.5,
+                metric: Metric::Lp { p: 1.0 },
+                range: 10.0,
+                ..Var::new(1, &[2.0], &[0], &[1.0])
+            },
+        ];
+        assert_eq!(scan(&ti, 4, &vars, (0, 4, 0.0), None), Some(2));
     }
 
     #[test]
     fn full_scan_ds_threshold_is_strict() {
-        let lo = array![0_i64];
-        let win_shape = array![2_i64];
-        let ti_flat = array![[0.5_f64, 0.4_f64]];
-        let ti_strides = array![1_i64];
-        let active_rows = array![0_i64];
-        let offsets = array![0_i64, 1_i64];
-        let de_sim = array![0.0_f64];
-        let lag_flat = array![0_i64];
-        let node_weights = array![1.0_f64];
-        let variable_weights = array![1.0_f64];
-        let metric_kinds = array![METRIC_LP];
-        let has_nan = array![0_u8];
-        let d_max = array![1.0_f64];
-        let p_norm = array![1.0_f64];
-        let target_rows = array![0_i64];
-
-        let result = scan_node(
-            lo.view(),
-            win_shape.view(),
-            0,
-            2,
-            0.5,
-            ti_flat.view(),
-            ti_strides.view(),
-            active_rows.view(),
-            offsets.view(),
-            de_sim.view(),
-            lag_flat.view(),
-            node_weights.view(),
-            variable_weights.view(),
-            metric_kinds.view(),
-            has_nan.view(),
-            d_max.view(),
-            p_norm.view(),
-            false,
-            0,
-            Array1::<f64>::zeros(0).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            target_rows.view(),
-            false,
-        )
-        .unwrap();
-        assert_eq!(result, array![1_i64]);
+        let ti = array![[0.5, 0.4]];
+        let vars = [Var {
+            metric: Metric::Lp { p: 1.0 },
+            ..Var::new(0, &[0.0], &[0], &[1.0])
+        }];
+        assert_eq!(scan(&ti, 2, &vars, (0, 2, 0.5), None), Some(1));
     }
 
     #[test]
     fn full_scan_dsbc_tie_keeps_first_in_scan_order() {
-        let lo = array![0_i64];
-        let win_shape = array![3_i64];
-        let ti_flat = array![[0.0_f64, 1.0_f64, 1.0_f64]];
-        let ti_strides = array![1_i64];
-        let active_rows = array![0_i64];
-        let offsets = array![0_i64, 1_i64];
-        let de_sim = array![1.0_f64];
-        let lag_flat = array![0_i64];
-        let node_weights = array![1.0_f64];
-        let variable_weights = array![1.0_f64];
-        let metric_kinds = array![METRIC_CATEGORICAL];
-        let has_nan = array![0_u8];
-        let d_max = array![1.0_f64];
-        let p_norm = array![1.0_f64];
-        let target_rows = array![0_i64];
-
-        let result = scan_node(
-            lo.view(),
-            win_shape.view(),
-            1,
-            2,
-            0.0,
-            ti_flat.view(),
-            ti_strides.view(),
-            active_rows.view(),
-            offsets.view(),
-            de_sim.view(),
-            lag_flat.view(),
-            node_weights.view(),
-            variable_weights.view(),
-            metric_kinds.view(),
-            has_nan.view(),
-            d_max.view(),
-            p_norm.view(),
-            false,
-            0,
-            Array1::<f64>::zeros(0).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            target_rows.view(),
-            false,
-        )
-        .unwrap();
-        assert_eq!(result, array![1_i64]);
+        let ti = array![[0.0, 1.0, 1.0]];
+        let vars = [Var::new(0, &[1.0], &[0], &[1.0])];
+        assert_eq!(scan(&ti, 3, &vars, (1, 2, 0.0), None), Some(1));
     }
 
     #[test]
     fn full_scan_skips_invalid_target_centres_and_can_return_none() {
-        let lo = array![0_i64];
-        let win_shape = array![3_i64];
-        let ti_flat = array![[1.0_f64, 1.0_f64, 1.0_f64], [f64::NAN, 7.0_f64, 8.0_f64],];
-        let ti_strides = array![1_i64];
-        let active_rows = array![0_i64];
-        let offsets = array![0_i64, 1_i64];
-        let de_sim = array![1.0_f64];
-        let lag_flat = array![0_i64];
-        let node_weights = array![1.0_f64];
-        let variable_weights = array![1.0_f64];
-        let metric_kinds = array![METRIC_CATEGORICAL];
-        let has_nan = array![0_u8];
-        let d_max = array![1.0_f64];
-        let p_norm = array![1.0_f64];
-        let target_rows = array![1_i64];
-
-        let result = scan_node(
-            lo.view(),
-            win_shape.view(),
-            0,
-            3,
-            0.0,
-            ti_flat.view(),
-            ti_strides.view(),
-            active_rows.view(),
-            offsets.view(),
-            de_sim.view(),
-            lag_flat.view(),
-            node_weights.view(),
-            variable_weights.view(),
-            metric_kinds.view(),
-            has_nan.view(),
-            d_max.view(),
-            p_norm.view(),
-            false,
-            0,
-            Array1::<f64>::zeros(0).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            target_rows.view(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(result, array![1_i64]);
-
-        let all_invalid_ti = array![[1.0_f64, 1.0_f64, 1.0_f64], [f64::NAN, f64::NAN, f64::NAN],];
-        let no_result = scan_node(
-            lo.view(),
-            win_shape.view(),
-            0,
-            3,
-            0.0,
-            all_invalid_ti.view(),
-            ti_strides.view(),
-            active_rows.view(),
-            offsets.view(),
-            de_sim.view(),
-            lag_flat.view(),
-            node_weights.view(),
-            variable_weights.view(),
-            metric_kinds.view(),
-            has_nan.view(),
-            d_max.view(),
-            p_norm.view(),
-            false,
-            0,
-            Array1::<f64>::zeros(0).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            target_rows.view(),
-            true,
-        );
-        assert!(no_result.is_none());
+        let vars = [Var::new(0, &[1.0], &[0], &[1.0])];
+        let ti = array![[1.0, 1.0, 1.0], [f64::NAN, 7.0, 8.0]];
+        assert_eq!(scan(&ti, 3, &vars, (0, 3, 0.0), Some(&[1])), Some(1));
+        let all_invalid = array![[1.0, 1.0, 1.0], [f64::NAN, f64::NAN, f64::NAN]];
+        assert_eq!(scan(&all_invalid, 3, &vars, (0, 3, 0.0), Some(&[1])), None);
     }
 
     #[test]
     fn full_scan_supports_l1_l2_lp_and_variation() {
-        let lo = array![0_i64];
-        let win_shape = array![3_i64];
-        let ti_flat = array![[0.0_f64, 0.0_f64, 1.0_f64, 3.0_f64]];
-        let ti_strides = array![1_i64];
-        let active_rows = array![0_i64];
-        let offsets = array![0_i64, 2_i64];
-        let de_sim = array![1.0_f64, 3.0_f64];
-        let lag_flat = array![0_i64, 1_i64];
-        let node_weights = array![0.5_f64, 0.5_f64];
-        let variable_weights = array![1.0_f64];
-        let has_nan = array![0_u8];
-        let d_max = array![3.0_f64];
-        let target_rows = array![0_i64];
-
-        for (metric, p) in [
-            (METRIC_LP, 1.0_f64),
-            (METRIC_LP, 2.0_f64),
-            (METRIC_LP, 3.0_f64),
-            (METRIC_VARIATION, 1.5_f64),
+        let ti = array![[0.0, 0.0, 1.0, 3.0]];
+        for metric in [
+            Metric::Lp { p: 1.0 },
+            Metric::Lp { p: 2.0 },
+            Metric::Lp { p: 3.0 },
+            Metric::Variation { p: 1.5 },
         ] {
-            let metric_kinds = array![metric];
-            let p_norm = array![p];
-            let result = scan_node(
-                lo.view(),
-                win_shape.view(),
-                0,
-                3,
-                0.0,
-                ti_flat.view(),
-                ti_strides.view(),
-                active_rows.view(),
-                offsets.view(),
-                de_sim.view(),
-                lag_flat.view(),
-                node_weights.view(),
-                variable_weights.view(),
-                metric_kinds.view(),
-                has_nan.view(),
-                d_max.view(),
-                p_norm.view(),
-                false,
-                0,
-                Array1::<f64>::zeros(0).view(),
-                Array1::<i64>::zeros(metric_kinds.len()).view(),
-                Array1::<i64>::zeros(metric_kinds.len()).view(),
-                target_rows.view(),
-                false,
-            )
-            .unwrap();
-            assert_eq!(result, array![2_i64]);
+            let vars = [Var {
+                metric,
+                range: 3.0,
+                ..Var::new(0, &[1.0, 3.0], &[0, 1], &[0.5, 0.5])
+            }];
+            assert_eq!(scan(&ti, 3, &vars, (0, 3, 0.0), None), Some(2));
         }
     }
 
     #[test]
     fn full_scan_masked_event_renormalizes_common_support() {
-        let lo = array![0_i64];
-        let win_shape = array![2_i64];
-        let ti_flat = array![[1.0_f64, f64::NAN, 0.0_f64]];
-        let ti_strides = array![1_i64];
-        let active_rows = array![0_i64];
-        let offsets = array![0_i64, 2_i64];
-        let de_sim = array![1.0_f64, 2.0_f64];
-        let lag_flat = array![0_i64, 1_i64];
-        let node_weights = array![0.25_f64, 0.75_f64];
-        let variable_weights = array![1.0_f64];
-        let metric_kinds = array![METRIC_LP];
-        let has_nan = array![1_u8];
-        let d_max = array![2.0_f64];
-        let p_norm = array![1.0_f64];
-        let target_rows = array![0_i64];
-
-        let result = scan_node(
-            lo.view(),
-            win_shape.view(),
-            0,
-            2,
-            0.0,
-            ti_flat.view(),
-            ti_strides.view(),
-            active_rows.view(),
-            offsets.view(),
-            de_sim.view(),
-            lag_flat.view(),
-            node_weights.view(),
-            variable_weights.view(),
-            metric_kinds.view(),
-            has_nan.view(),
-            d_max.view(),
-            p_norm.view(),
-            false,
-            0,
-            Array1::<f64>::zeros(0).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            Array1::<i64>::zeros(metric_kinds.len()).view(),
-            target_rows.view(),
-            false,
-        )
-        .unwrap();
-        assert_eq!(result, array![0_i64]);
+        let ti = array![[1.0, f64::NAN, 0.0]];
+        let vars = [Var {
+            metric: Metric::Lp { p: 1.0 },
+            masked: true,
+            range: 2.0,
+            ..Var::new(0, &[1.0, 2.0], &[0, 1], &[0.25, 0.75])
+        }];
+        assert_eq!(scan(&ti, 2, &vars, (0, 2, 0.0), None), Some(0));
     }
 
     #[test]
-    fn scan_node_cat_finds_exact_match() {
-        // TI (1D): [1,2,3,2,1], window lo=[0], shape=[5], de=[2], lag=[0], w=[1.0]
-        // DSBC: first exact match at scan position 1 (ti[1]=2) → return [1]
-        let lo = array![0_i64];
-        let win_shape = array![5_i64];
-        let ti_flat = array![1.0_f64, 2.0_f64, 3.0_f64, 2.0_f64, 1.0_f64];
-        let ti_strides = array![1_i64];
-        let de_sim = array![2.0_f64];
-        let lag_flat = array![0_i64];
-        let weights = array![1.0_f64];
-        let result = scan_node_categorical(
-            lo.view(),
-            win_shape.view(),
-            0,
-            5,
-            0.0,
-            de_sim.view(),
-            ti_flat.view(),
-            ti_strides.view(),
-            lag_flat.view(),
-            weights.view(),
-        );
-        assert!(result.is_some());
-        assert_eq!(result.unwrap()[0], 1);
-    }
-
-    #[test]
-    fn scan_node_cat_returns_best_when_no_exact() {
-        // TI: [0,0,1], de=[2], DSBC → no exact match → best is any (all d=1.0) → first scanned
-        let lo = array![0_i64];
-        let win_shape = array![3_i64];
-        let ti_flat = array![0.0_f64, 0.0_f64, 1.0_f64];
-        let ti_strides = array![1_i64];
-        let de_sim = array![2.0_f64];
-        let lag_flat = array![0_i64];
-        let weights = array![1.0_f64];
-        let result = scan_node_categorical(
-            lo.view(),
-            win_shape.view(),
-            0,
-            3,
-            0.0,
-            de_sim.view(),
-            ti_flat.view(),
-            ti_strides.view(),
-            lag_flat.view(),
-            weights.view(),
-        );
-        assert!(result.is_some());
-        assert_eq!(result.unwrap()[0], 0); // first scanned, all equal d=1.0
-    }
-
-    #[test]
-    fn scan_node_cat_ds_mode_early_exit() {
-        // DS mode: threshold=0.6. TI: [0,1,2], de=[1]
-        // candidate 0: ti[0]=0 ≠ 1 → d=1.0 (≥0.6, no exit); candidate 1: ti[1]=1 == 1 → d=0.0 < 0.6 → exit
-        let lo = array![0_i64];
-        let win_shape = array![3_i64];
-        let ti_flat = array![0.0_f64, 1.0_f64, 2.0_f64];
-        let ti_strides = array![1_i64];
-        let de_sim = array![1.0_f64];
-        let lag_flat = array![0_i64];
-        let weights = array![1.0_f64];
-        let result = scan_node_categorical(
-            lo.view(),
-            win_shape.view(),
-            0,
-            3,
-            0.6,
-            de_sim.view(),
-            ti_flat.view(),
-            ti_strides.view(),
-            lag_flat.view(),
-            weights.view(),
-        );
-        assert!(result.is_some());
-        assert_eq!(result.unwrap()[0], 1);
-    }
-
-    #[test]
-    fn scan_node_cat_distinguishes_close_labels() {
-        // Candidate 0 (0.2) differs from de=0.1; candidate 1 is the exact match.
-        // The old tolerance-based comparison incorrectly accepted candidate 0.
-        let lo = array![0_i64];
-        let win_shape = array![2_i64];
-        let ti_flat = array![0.2_f64, 0.1_f64];
-        let ti_strides = array![1_i64];
-        let de_sim = array![0.1_f64];
-        let lag_flat = array![0_i64];
-        let weights = array![1.0_f64];
-        let result = scan_node_categorical(
-            lo.view(),
-            win_shape.view(),
-            0,
-            2,
-            0.0,
-            de_sim.view(),
-            ti_flat.view(),
-            ti_strides.view(),
-            lag_flat.view(),
-            weights.view(),
-        );
-        assert!(result.is_some());
-        assert_eq!(result.unwrap()[0], 1);
+    fn sequential_wrap_does_not_overflow() {
+        let size = usize::MAX;
+        assert_eq!(sequential_position(size - 1, 0, size), size - 1);
+        assert_eq!(sequential_position(size - 1, 1, size), 0);
+        assert_eq!(sequential_position(size - 1, 2, size), 1);
     }
 }

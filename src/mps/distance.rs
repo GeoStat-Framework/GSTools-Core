@@ -1,50 +1,95 @@
+use super::scan::Metric;
+use super::validation::validate_block_inputs;
+use super::MpsError;
 use ndarray::{Array1, ArrayView1};
-use rayon::prelude::{IntoParallelIterator, ParallelIterator};
+use std::ops::Index;
 
-#[inline]
-pub(super) fn categorical_candidate_distance(
-    base: i64,
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-) -> f64 {
-    de_sim
-        .iter()
-        .zip(lag_flat.iter())
-        .zip(node_weights.iter())
-        .fold(0.0_f64, |distance, ((&de_val, &lag), &weight)| {
-            let ti_val = ti_flat[(base + lag) as usize];
-            distance + if de_val != ti_val { weight } else { 0.0 }
-        })
+#[derive(Clone, Copy)]
+pub(crate) enum TiRow<'a> {
+    Contiguous(&'a [f64]),
+    Strided(ArrayView1<'a, f64>),
 }
 
-#[inline]
-pub(super) fn categorical_masked_candidate_distance(
+impl<'a> TiRow<'a> {
+    pub(crate) fn new(view: ArrayView1<'a, f64>) -> Self {
+        match view.to_slice() {
+            Some(data) => Self::Contiguous(data),
+            None => Self::Strided(view),
+        }
+    }
+}
+
+// Select the layout before evaluating lags. Both instantiations use the
+// same scoring code and checked indexing.
+macro_rules! with_ti_row {
+    ($ti:expr, $row:ident, $body:expr) => {
+        match $ti {
+            TiRow::Contiguous($row) => $body,
+            TiRow::Strided(ref $row) => $body,
+        }
+    };
+}
+pub(super) use with_ti_row;
+
+/// One variable's data event: observed values, flat TI lags and node weights.
+#[derive(Clone, Copy)]
+pub(crate) struct EventView<'a> {
+    pub(crate) values: ArrayView1<'a, f64>,
+    pub(crate) lags: ArrayView1<'a, i64>,
+    pub(crate) weights: ArrayView1<'a, f64>,
+}
+
+/// Fold `term(weight, event value, TI value)` over an event in lag order.
+///
+/// Returns the summed terms and the summed weights. With `MASKED`, positions
+/// whose TI value is NaN are skipped.
+#[inline(always)]
+fn fold_terms<const MASKED: bool>(
     base: i64,
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-) -> f64 {
-    let (mismatch, weight_sum) = de_sim
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
+    term: impl Fn(f64, f64, f64) -> f64,
+) -> (f64, f64) {
+    event
+        .values
         .iter()
-        .zip(lag_flat.iter())
-        .zip(node_weights.iter())
+        .zip(event.lags.iter())
+        .zip(event.weights.iter())
         .fold(
             (0.0_f64, 0.0_f64),
-            |(mismatch, weight_sum), ((&de_val, &lag), &weight)| {
-                let ti_val = ti_flat[(base + lag) as usize];
-                if ti_val.is_nan() {
-                    (mismatch, weight_sum)
+            |(aggregate, weight_sum), ((&value, &lag), &weight)| {
+                let ti_value = ti[(base + lag) as usize];
+                if MASKED && ti_value.is_nan() {
+                    (aggregate, weight_sum)
                 } else {
                     (
-                        mismatch + if de_val != ti_val { weight } else { 0.0 },
+                        aggregate + term(weight, value, ti_value),
                         weight_sum + weight,
                     )
                 }
             },
-        );
+        )
+}
+
+/// Weighted categorical mismatch for one candidate.
+///
+/// $$
+/// d = \sum_i w_i \, [s_i \ne t_i].
+/// $$
+/// The masked form skips missing TI values and divides by the surviving
+/// weight; a candidate without support is $+\infty$.
+#[inline]
+pub(super) fn categorical_candidate_distance(
+    base: i64,
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
+    masked: bool,
+) -> f64 {
+    let mismatch = |weight, value, ti_value| if value != ti_value { weight } else { 0.0 };
+    if !masked {
+        return fold_terms::<false>(base, event, ti, mismatch).0;
+    }
+    let (mismatch, weight_sum) = fold_terms::<true>(base, event, ti, mismatch);
     if weight_sum > 0.0 {
         mismatch / weight_sum
     } else {
@@ -52,535 +97,10 @@ pub(super) fn categorical_masked_candidate_distance(
     }
 }
 
-/// Fused gather + weighted categorical distance over a block of TI candidates.
+/// Penalty cost $T_{s,t}$ for one flattened `ncat x ncat` matrix.
 ///
-/// For each candidate `b`, reads TI values at flat positions
-/// `base_flat[b] + lag_flat[i]` for each lag `i` and computes the weighted
-/// categorical mismatch against `de_sim`:
-///
-/// `dist[b] = Σᵢ node_weights[i] · (de_sim[i] ≠ ti_flat[base_flat[b] + lag_flat[i]])`
-///
-/// The caller guarantees all `base_flat[b] + lag_flat[i]` indices are in-bounds.
-/// Python exports validate this invariant; the production Rust engine
-/// constructs valid TI search windows before calling the trusted kernels.
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)` with values in `[0.0, 1.0]`.
-pub fn dist_block_categorical(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-) -> Array1<f64> {
-    Array1::from_iter(
-        base_flat.iter().map(|&base| {
-            categorical_candidate_distance(base, de_sim, ti_flat, lag_flat, node_weights)
-        }),
-    )
-}
-
-/// Parallel (Rayon) variant of [`dist_block_categorical`] for standalone
-/// benchmarking; not used by the production DS engine.
-///
-/// Candidate rows are independent and are evaluated in parallel. Rayon uses
-/// an indexed iterator, so the returned array preserves the input candidate
-/// order. The lag/weight accumulation within each candidate remains strictly
-/// sequential, preserving the scalar summation order and thread-count-
-/// independent results.
-///
-/// This function uses the currently installed Rayon pool. Set
-/// `RAYON_NUM_THREADS` before the first Rayon call to configure that pool.
-///
-/// # Arguments
-///
-/// Arguments have the same meaning and shape contract as
-/// [`dist_block_categorical`].
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)` in the original candidate order.
-pub fn dist_block_categorical_rayon(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-) -> Array1<f64> {
-    let distances: Vec<f64> = (0..base_flat.len())
-        .into_par_iter()
-        .map(|index| {
-            categorical_candidate_distance(
-                base_flat[index],
-                de_sim,
-                ti_flat,
-                lag_flat,
-                node_weights,
-            )
-        })
-        .collect();
-    Array1::from_vec(distances)
-}
-
-/// Fused gather + masked weighted categorical distance over TI candidates.
-///
-/// This is the masked counterpart of [`dist_block_categorical`]. For every
-/// candidate, TI event positions whose value is `NaN` are excluded. The
-/// surviving node weights are renormalized within that candidate:
-///
-/// `dist[b] = Σ(valid mismatch weights) / Σ(valid weights)`
-///
-/// A candidate with no positive surviving weight returns `+∞`, matching
-/// the masked distance contract. TI NaN values denote missing support; the
-/// public boundary rejects infinity and nonfinite simulation events.
-///
-/// The caller guarantees all flat indices are in bounds. The Rust production
-/// engine validates candidate centers, selects the winner, handles fallback,
-/// retrieves the selected value, and writes the simulation grid.
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)`; excluded candidates contain `+∞`.
-pub fn dist_block_categorical_masked(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-) -> Array1<f64> {
-    Array1::from_iter(base_flat.iter().map(|&base| {
-        categorical_masked_candidate_distance(base, de_sim, ti_flat, lag_flat, node_weights)
-    }))
-}
-
-/// Parallel (Rayon) masked categorical kernel for standalone benchmarking only.
-///
-/// It preserves candidate order and keeps each candidate's masked lag
-/// reduction sequential. It is not wired into the production DS engine.
-///
-/// # Arguments
-///
-/// Arguments have the same meaning and shape contract as
-/// [`dist_block_categorical_masked`].
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)`; excluded candidates contain `+∞`.
-pub fn dist_block_categorical_masked_rayon(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-) -> Array1<f64> {
-    let distances: Vec<f64> = (0..base_flat.len())
-        .into_par_iter()
-        .map(|index| {
-            categorical_masked_candidate_distance(
-                base_flat[index],
-                de_sim,
-                ti_flat,
-                lag_flat,
-                node_weights,
-            )
-        })
-        .collect();
-    Array1::from_vec(distances)
-}
-
-/// Fused gather + weighted L1 distance over a block of TI candidates.
-///
-/// `dist[b] = Σᵢ node_weights[i] · |de_sim[i] − ti_flat[base_flat[b] + lag_flat[i]]| / d_max`
-///
-/// # Arguments
-///
-/// * `d_max` – TI value range (max − min over finite cells); from `Variable.d_max`.
-///   `Variable._data_range` guarantees this is positive.
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)`, values nominally in `[0, 1]`.
-pub fn dist_block_l1(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-    d_max: f64,
-) -> Array1<f64> {
-    Array1::from_iter(base_flat.iter().map(|&base| {
-        continuous_candidate_distance::<true>(
-            base,
-            de_sim,
-            ti_flat,
-            lag_flat,
-            node_weights,
-            d_max,
-            1.0,
-            false,
-        )
-    }))
-}
-
-/// Fused gather + masked weighted L1 distance over TI candidates.
-///
-/// This preserves `vec_l1_dist(..., has_nan=True)`: candidate TI event
-/// positions containing `NaN` are excluded, surviving node weights are
-/// renormalized per candidate, and a candidate with no positive surviving
-/// weight returns `+∞`.
-///
-/// `dist[b] = Σ(valid weight · |SG − TI| / d_max) / Σ(valid weights)`
-///
-/// Missingness is deliberately `is_nan`, not `is_finite`, to match the current
-/// Python oracle exactly. For complete TIs, use [`dist_block_l1`].
-///
-/// # Arguments
-///
-/// * `d_max` – TI finite-value range used for normalization. Must be positive.
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)`; excluded candidates contain `+∞`.
-pub fn dist_block_l1_masked(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-    d_max: f64,
-) -> Array1<f64> {
-    Array1::from_iter(base_flat.iter().map(|&base| {
-        continuous_candidate_distance::<true>(
-            base,
-            de_sim,
-            ti_flat,
-            lag_flat,
-            node_weights,
-            d_max,
-            1.0,
-            true,
-        )
-    }))
-}
-
-/// Fused gather + weighted L2 distance over a block of TI candidates.
-///
-/// `dist[b] = √(Σᵢ node_weights[i] · ((de_sim[i] − ti_flat[base_flat[b] + lag_flat[i]]) / d_max)²)`
-///
-/// # Arguments
-///
-/// * `d_max` – TI value range for normalization. Must be positive.
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)`.
-pub fn dist_block_l2(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-    d_max: f64,
-) -> Array1<f64> {
-    Array1::from_iter(base_flat.iter().map(|&base| {
-        continuous_candidate_distance::<true>(
-            base,
-            de_sim,
-            ti_flat,
-            lag_flat,
-            node_weights,
-            d_max,
-            2.0,
-            false,
-        )
-    }))
-}
-
-/// Fused gather + masked weighted L2 distance over TI candidates.
-///
-/// Candidate TI event positions containing `NaN` are excluded. Surviving
-/// node weights are renormalized for each candidate before taking the square
-/// root:
-///
-/// `dist[b] = √(Σ(valid weight · ((SG − TI) / d_max)²) / Σ(valid weights))`
-///
-/// A candidate with no positive surviving weight returns `+∞`. Missingness is
-/// defined by `is_nan`; Python-callable boundaries reject infinite inputs.
-///
-/// # Arguments
-///
-/// * `d_max` – TI finite-value range used for normalization. Must be positive.
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)`; excluded candidates contain `+∞`.
-pub fn dist_block_l2_masked(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-    d_max: f64,
-) -> Array1<f64> {
-    Array1::from_iter(base_flat.iter().map(|&base| {
-        continuous_candidate_distance::<true>(
-            base,
-            de_sim,
-            ti_flat,
-            lag_flat,
-            node_weights,
-            d_max,
-            2.0,
-            true,
-        )
-    }))
-}
-
-/// Fused gather + weighted Lp distance over a block of TI candidates.
-///
-/// `dist[b] = (Σᵢ node_weights[i] · |de_sim[i] − ti_flat[base_flat[b] + lag_flat[i]]|ᵖ / d_maxᵖ)^(1/p)`
-///
-/// For `p ∈ {1, 2}` the formulas match L1 and L2 in real arithmetic. This helper
-/// retains the generic power operations, which may round differently.
-///
-/// # Arguments
-///
-/// * `d_max` – TI value range for normalization. Must be positive.
-/// * `p` – Lp norm exponent; from `Variable.p_norm`. Must be positive.
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)`.
-pub fn dist_block_lp(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-    d_max: f64,
-    p: f64,
-) -> Array1<f64> {
-    let inv_p = p.recip();
-    Array1::from_iter(base_flat.iter().map(|&base| {
-        de_sim
-            .iter()
-            .zip(lag_flat.iter())
-            .zip(node_weights.iter())
-            .fold(0.0_f64, |acc, ((&de_val, &lag), &wt)| {
-                let diff = (de_val - ti_flat[(base + lag) as usize]).abs() / d_max;
-                acc + wt * diff.powf(p)
-            })
-            .powf(inv_p)
-    }))
-}
-
-/// Fused gather + masked weighted Lp distance over TI candidates.
-///
-/// Candidate TI event positions containing `NaN` are excluded and surviving
-/// weights are renormalized per candidate:
-///
-/// `dist[b] = (Σ(valid weight · |(SG − TI) / d_max|ᵖ) / Σ(valid weights))^(1/p)`
-///
-/// A candidate with no positive surviving weight returns `+∞`. The `p = 1`
-/// and `p = 2` cases use the same arithmetic as the specialized masked L1 and L2 helpers.
-///
-/// # Arguments
-///
-/// * `d_max` – TI finite-value range used for normalization. Must be positive.
-/// * `p` – Lp norm exponent. Must be positive.
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)`; excluded candidates contain `+∞`.
-#[allow(clippy::too_many_arguments)]
-pub fn dist_block_lp_masked(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-    d_max: f64,
-    p: f64,
-) -> Array1<f64> {
-    Array1::from_iter(base_flat.iter().map(|&base| {
-        continuous_candidate_distance::<true>(
-            base,
-            de_sim,
-            ti_flat,
-            lag_flat,
-            node_weights,
-            d_max,
-            p,
-            true,
-        )
-    }))
-}
-
-/// Fused gather + weighted variation distance over a block of TI candidates.
-///
-/// Variation distance compares the *shape* of the pattern (deviation from the
-/// local mean) rather than raw values, so a constant vertical shift between two
-/// otherwise identical patterns has distance zero. For each candidate `b`, with
-/// SG mean `S̄ = mean(de_sim)` and candidate TI mean `T̄_b = mean over the event
-/// positions of that candidate`:
-///
-/// `dist[b] = min(1, [Σᵢ node_weights[i] · |((de_sim[i] − S̄) − (T_{b,i} − T̄_b)) / (2·d_max)|ᵖ]^(1/p))`
-///
-/// Both means are **unweighted** arithmetic means over the `n` event positions;
-/// the node weights apply only to the centered error contributions. The `S̄`
-/// mean is computed once per call; `T̄_b` is candidate-specific and needs one
-/// extra pass over the event positions per candidate.
-///
-/// This kernel is the NaN-free counterpart of `vec_variation_dist` in
-/// `tests/_mps_distance_ref.py`. It returns only the distance vector — the
-/// winning-anchor mean shift is applied separately by the Rust production
-/// engine or the retained `TrainingImage.adjust_value` helper.
-///
-/// # Arguments
-///
-/// * `d_max` – TI value range for normalization. Must be positive.
-/// * `p` – Variation Lp exponent; from `Variable.variation_p_norm`. Must be positive.
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)` with values in `[0, 1]`.
-#[allow(clippy::too_many_arguments)]
-pub fn dist_block_variation(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-    d_max: f64,
-    p: f64,
-) -> Array1<f64> {
-    let n = de_sim.len() as f64;
-    // SG mean is the same for every candidate; compute it once.
-    let de_mean = de_sim.sum() / n;
-    let two_dmax = 2.0 * d_max;
-    // `f64::min` ignores a NaN operand, whereas NumPy's `minimum` propagates
-    // it. Preserve the Python oracle for non-finite direct-FFI inputs too.
-    let clamp = |value: f64| {
-        if value.is_nan() {
-            value
-        } else {
-            value.min(1.0)
-        }
-    };
-
-    // Candidate TI mean over the event positions (unweighted); one pass.
-    let ti_mean = |base: i64| -> f64 {
-        lag_flat
-            .iter()
-            .map(|&lag| ti_flat[(base + lag) as usize])
-            .sum::<f64>()
-            / n
-    };
-
-    // Specialize p == 2 (the `variation` default) and p == 1 to avoid a
-    // per-element `powf`, which otherwise dominates runtime and makes the
-    // fused kernel slower than NumPy's vectorized power. General `p` keeps the
-    // `powf` path. `2*d_max` normalizes the common case to [0, 1]; SG values
-    // are not bounded by the TI range (conditioning / mean-shifts), so clamp.
-    if p == 2.0 {
-        Array1::from_iter(base_flat.iter().map(|&base| {
-            let tm = ti_mean(base);
-            let inner = de_sim
-                .iter()
-                .zip(lag_flat.iter())
-                .zip(node_weights.iter())
-                .fold(0.0_f64, |acc, ((&de_val, &lag), &wt)| {
-                    let ti_val = ti_flat[(base + lag) as usize];
-                    let c = ((de_val - de_mean) - (ti_val - tm)) / two_dmax;
-                    acc + wt * c * c
-                });
-            clamp(inner.sqrt())
-        }))
-    } else if p == 1.0 {
-        Array1::from_iter(base_flat.iter().map(|&base| {
-            let tm = ti_mean(base);
-            let inner = de_sim
-                .iter()
-                .zip(lag_flat.iter())
-                .zip(node_weights.iter())
-                .fold(0.0_f64, |acc, ((&de_val, &lag), &wt)| {
-                    let ti_val = ti_flat[(base + lag) as usize];
-                    let c = ((de_val - de_mean) - (ti_val - tm)) / two_dmax;
-                    acc + wt * c.abs()
-                });
-            clamp(inner)
-        }))
-    } else {
-        let inv_p = p.recip();
-        Array1::from_iter(base_flat.iter().map(|&base| {
-            let tm = ti_mean(base);
-            let inner = de_sim
-                .iter()
-                .zip(lag_flat.iter())
-                .zip(node_weights.iter())
-                .fold(0.0_f64, |acc, ((&de_val, &lag), &wt)| {
-                    let ti_val = ti_flat[(base + lag) as usize];
-                    let diff = (de_val - de_mean) - (ti_val - tm);
-                    acc + wt * (diff / two_dmax).abs().powf(p)
-                });
-            clamp(inner.powf(inv_p))
-        }))
-    }
-}
-
-/// Fused gather + masked weighted variation distance over TI candidates.
-///
-/// For each candidate, TI event positions containing `NaN` are excluded. The
-/// SG and TI means are both computed over that candidate's common defined
-/// support, then the centered powered error is aggregated with the surviving
-/// node weights and renormalized:
-///
-/// `dist[b] = min(1, [Σ(valid weight · |centered_error / (2·d_max)|ᵖ) / Σ(valid weights)]^(1/p))`
-///
-/// The support means are unweighted; weights apply only to the centered error.
-/// Empty support, zero surviving weight, and non-finite aggregates return
-/// `+∞`, so the candidate cannot be selected. The production engine applies
-/// the accepted-value mean shift separately; this block kernel returns distances.
-///
-/// # Arguments
-///
-/// * `d_max` – TI finite-value range used for normalization. Must be positive.
-/// * `p` – Variation Lp exponent. Must be positive.
-///
-/// # Returns
-///
-/// Distance array of shape `(B,)` in `[0, 1]`; excluded candidates contain `+∞`.
-#[allow(clippy::too_many_arguments)]
-pub fn dist_block_variation_masked(
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    base_flat: ArrayView1<'_, i64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-    d_max: f64,
-    p: f64,
-) -> Array1<f64> {
-    Array1::from_iter(base_flat.iter().map(|&base| {
-        variation_candidate_distance(
-            base,
-            de_sim,
-            ti_flat,
-            lag_flat,
-            node_weights,
-            d_max,
-            p,
-            true,
-        )
-    }))
-}
-
-/// Penalty cost `T[sim_code, ti_code]` for one flattened `ncat x ncat` matrix.
-///
-/// Codes are read from `f64` event/TI values and are validated on the Python
-/// side (`_check_category_codes`); an out-of-range code here is treated as a
-/// full mismatch (cost `1.0`) instead of panicking (release profile aborts on
-/// panic).
+/// Codes are read from `f64` values. A negative or out-of-range code costs
+/// `1.0`, a full mismatch.
 #[inline]
 fn penalty_cost(penalty: &[f64], offset: usize, ncat: usize, sim_val: f64, ti_val: f64) -> f64 {
     let sim_code = sim_val as usize;
@@ -594,199 +114,329 @@ fn penalty_cost(penalty: &[f64], offset: usize, ncat: usize, sim_val: f64, ti_va
 /// Weighted categorical **penalty** distance for one candidate.
 ///
 /// Like [`categorical_candidate_distance`] but replaces the 0/1 mismatch with
-/// the asymmetric cost `T[sim_code, ti_code]` (zero diagonal, off-diagonal in
-/// `[0, 1]`). `penalty` is the variable's flattened `ncat x ncat` matrix.
+/// the asymmetric cost $T_{s_i,t_i}$ (zero diagonal, off-diagonal in
+/// $[0, 1]$). `penalty` holds the variable's flattened `ncat x ncat` matrix
+/// at `offset`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn categorical_penalty_candidate_distance(
     base: i64,
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
     penalty: &[f64],
     offset: usize,
     ncat: usize,
     masked: bool,
 ) -> f64 {
-    if masked {
-        let (cost, weight_sum) = de_sim
-            .iter()
-            .zip(lag_flat.iter())
-            .zip(node_weights.iter())
-            .fold(
-                (0.0_f64, 0.0_f64),
-                |(cost, weight_sum), ((&de_val, &lag), &weight)| {
-                    let ti_val = ti_flat[(base + lag) as usize];
-                    if ti_val.is_nan() {
-                        (cost, weight_sum)
-                    } else {
-                        (
-                            cost + weight * penalty_cost(penalty, offset, ncat, de_val, ti_val),
-                            weight_sum + weight,
-                        )
-                    }
-                },
-            );
-        if weight_sum > 0.0 {
-            cost / weight_sum
-        } else {
-            f64::INFINITY
-        }
+    let cost = |weight: f64, value, ti_value| {
+        weight * penalty_cost(penalty, offset, ncat, value, ti_value)
+    };
+    if !masked {
+        return fold_terms::<false>(base, event, ti, cost).0;
+    }
+    let (cost, weight_sum) = fold_terms::<true>(base, event, ti, cost);
+    if weight_sum > 0.0 {
+        cost / weight_sum
     } else {
-        de_sim
-            .iter()
-            .zip(lag_flat.iter())
-            .zip(node_weights.iter())
-            .fold(0.0_f64, |distance, ((&de_val, &lag), &weight)| {
-                let ti_val = ti_flat[(base + lag) as usize];
-                distance + weight * penalty_cost(penalty, offset, ncat, de_val, ti_val)
-            })
+        f64::INFINITY
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(super) fn continuous_candidate_distance<const BLOCK: bool>(
-    base: i64,
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
-    d_max: f64,
-    p: f64,
-    masked: bool,
-) -> f64 {
-    let (aggregate, weight_sum) = de_sim
-        .iter()
-        .zip(lag_flat.iter())
-        .zip(node_weights.iter())
-        .fold(
-            (0.0_f64, 0.0_f64),
-            |(aggregate, weight_sum), ((&de_val, &lag), &weight)| {
-                let ti_val = ti_flat[(base + lag) as usize];
-                if masked && ti_val.is_nan() {
-                    (aggregate, weight_sum)
-                } else {
-                    let weighted_contribution = if p == 1.0 {
-                        weight * (de_val - ti_val).abs() / d_max
-                    } else if p == 2.0 {
-                        let diff = (de_val - ti_val) / d_max;
-                        weight * diff * diff
-                    } else {
-                        let diff = (de_val - ti_val).abs() / d_max;
-                        weight * diff.powf(p)
-                    };
-                    (aggregate + weighted_contribution, weight_sum + weight)
-                }
-            },
-        );
+/// Root of a summed Lp aggregate, specialized for `p = 1` and `p = 2`.
+#[inline(always)]
+fn lp_root(aggregate: f64, p: f64) -> f64 {
+    if p == 1.0 {
+        aggregate
+    } else if p == 2.0 {
+        aggregate.sqrt()
+    } else {
+        aggregate.powf(p.recip())
+    }
+}
 
-    let normalized = if masked {
-        // Raw Rust block callers get infinity for an unordered weight sum.
-        // Keep the scanner's existing nonpositive-only check.
-        let no_support = if BLOCK {
-            weight_sum.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
-        } else {
-            weight_sum <= 0.0
-        };
-        if no_support {
+#[inline(always)]
+fn continuous_with<const MASKED: bool>(
+    base: i64,
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
+    p: f64,
+    term: impl Fn(f64, f64, f64) -> f64,
+) -> f64 {
+    let (aggregate, weight_sum) = fold_terms::<MASKED>(base, event, ti, term);
+    if MASKED {
+        // Validated weights are finite and nonnegative, so a subset sum is
+        // either positive or a candidate without support.
+        if weight_sum <= 0.0 {
             return f64::INFINITY;
         }
-        aggregate / weight_sum
+        lp_root(aggregate / weight_sum, p)
     } else {
-        aggregate
-    };
-    if p == 1.0 {
-        normalized
-    } else if p == 2.0 {
-        normalized.sqrt()
-    } else {
-        normalized.powf(p.recip())
+        lp_root(aggregate, p)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Normalized weighted Lp distance for one candidate.
+///
+/// $$
+/// d = \left[\sum_i w_i \left|\frac{s_i-t_i}{d_{\max}}\right|^p\right]^{1/p}.
+/// $$
+/// The masked form skips missing TI values and divides by the surviving
+/// weight before the root; a candidate without support is $+\infty$.
+/// `p = 1` and `p = 2` avoid `powf` with their own operation order.
 #[inline]
-pub(super) fn variation_candidate_distance(
+pub(super) fn continuous_candidate_distance(
     base: i64,
-    de_sim: ArrayView1<'_, f64>,
-    ti_flat: ArrayView1<'_, f64>,
-    lag_flat: ArrayView1<'_, i64>,
-    node_weights: ArrayView1<'_, f64>,
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
     d_max: f64,
     p: f64,
     masked: bool,
 ) -> f64 {
-    let (de_sum, ti_sum, support_count) = de_sim.iter().zip(lag_flat.iter()).fold(
+    let l1 = |weight: f64, value: f64, ti_value: f64| weight * (value - ti_value).abs() / d_max;
+    let l2 = |weight: f64, value: f64, ti_value: f64| {
+        let diff = (value - ti_value) / d_max;
+        weight * diff * diff
+    };
+    let lp = |weight: f64, value: f64, ti_value: f64| {
+        let diff = (value - ti_value).abs() / d_max;
+        weight * diff.powf(p)
+    };
+    match (masked, p) {
+        (false, p) if p == 1.0 => continuous_with::<false>(base, event, ti, p, l1),
+        (false, p) if p == 2.0 => continuous_with::<false>(base, event, ti, p, l2),
+        (false, p) => continuous_with::<false>(base, event, ti, p, lp),
+        (true, p) if p == 1.0 => continuous_with::<true>(base, event, ti, p, l1),
+        (true, p) if p == 2.0 => continuous_with::<true>(base, event, ti, p, l2),
+        (true, p) => continuous_with::<true>(base, event, ti, p, lp),
+    }
+}
+
+#[inline(always)]
+fn variation_with<const MASKED: bool>(
+    base: i64,
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
+    d_max: f64,
+    p: f64,
+    contribution: impl Fn(f64) -> f64,
+) -> f64 {
+    let (sum, ti_sum, support) = event.values.iter().zip(event.lags.iter()).fold(
         (0.0_f64, 0.0_f64, 0_usize),
-        |(de_sum, ti_sum, count), (&de_val, &lag)| {
-            let ti_val = ti_flat[(base + lag) as usize];
-            if masked && ti_val.is_nan() {
-                (de_sum, ti_sum, count)
+        |(sum, ti_sum, count), (&value, &lag)| {
+            let ti_value = ti[(base + lag) as usize];
+            if MASKED && ti_value.is_nan() {
+                (sum, ti_sum, count)
             } else {
-                (de_sum + de_val, ti_sum + ti_val, count + 1)
+                (sum + value, ti_sum + ti_value, count + 1)
             }
         },
     );
-    if support_count == 0 {
+    if support == 0 {
         return f64::INFINITY;
     }
-    let count = support_count as f64;
-    let de_mean = de_sum / count;
-    let ti_mean = ti_sum / count;
+    let count = support as f64;
+    let (mean, ti_mean) = (sum / count, ti_sum / count);
     let two_dmax = 2.0 * d_max;
-
-    let (aggregate, weight_sum) = de_sim
-        .iter()
-        .zip(lag_flat.iter())
-        .zip(node_weights.iter())
-        .fold(
-            (0.0_f64, 0.0_f64),
-            |(aggregate, weight_sum), ((&de_val, &lag), &weight)| {
-                let ti_val = ti_flat[(base + lag) as usize];
-                if masked && ti_val.is_nan() {
-                    (aggregate, weight_sum)
-                } else {
-                    let centered = ((de_val - de_mean) - (ti_val - ti_mean)) / two_dmax;
-                    let contribution = if p == 1.0 {
-                        centered.abs()
-                    } else if p == 2.0 {
-                        centered * centered
-                    } else {
-                        centered.abs().powf(p)
-                    };
-                    (aggregate + weight * contribution, weight_sum + weight)
-                }
-            },
-        );
-
-    let normalized = if masked {
+    let (aggregate, weight_sum) =
+        fold_terms::<MASKED>(base, event, ti, |weight, value, ti_value| {
+            weight * contribution(((value - mean) - (ti_value - ti_mean)) / two_dmax)
+        });
+    if MASKED {
         if weight_sum <= 0.0 || !weight_sum.is_finite() {
             return f64::INFINITY;
         }
-        aggregate / weight_sum
-    } else {
-        aggregate
-    };
-    let distance = if p == 1.0 {
-        normalized
-    } else if p == 2.0 {
-        normalized.sqrt()
-    } else {
-        normalized.powf(p.recip())
-    };
-    if masked {
+        let distance = lp_root(aggregate / weight_sum, p);
         if distance.is_finite() {
             distance.min(1.0)
         } else {
             f64::INFINITY
         }
-    } else if distance.is_nan() {
-        distance
     } else {
-        distance.min(1.0)
+        let distance = lp_root(aggregate, p);
+        if distance.is_nan() {
+            distance
+        } else {
+            distance.min(1.0)
+        }
     }
+}
+
+/// Common-support mean-centered variation distance for one candidate.
+///
+/// With unweighted means $\bar s$ and $\bar t$ over the compared positions,
+/// $$
+/// d = \min\left(1, \left[\sum_i w_i \left|\frac{(s_i-\bar s)-(t_i-\bar t)}
+///     {2 d_{\max}}\right|^p\right]^{1/p}\right).
+/// $$
+/// The masked form uses the common defined support, divides by its weight,
+/// and returns $+\infty$ without support or for a nonfinite result.
+#[inline]
+pub(super) fn variation_candidate_distance(
+    base: i64,
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
+    d_max: f64,
+    p: f64,
+    masked: bool,
+) -> f64 {
+    let abs = |centered: f64| centered.abs();
+    let square = |centered: f64| centered * centered;
+    let power = |centered: f64| centered.abs().powf(p);
+    match (masked, p) {
+        (false, p) if p == 1.0 => variation_with::<false>(base, event, ti, d_max, p, abs),
+        (false, p) if p == 2.0 => variation_with::<false>(base, event, ti, d_max, p, square),
+        (false, p) => variation_with::<false>(base, event, ti, d_max, p, power),
+        (true, p) if p == 1.0 => variation_with::<true>(base, event, ti, d_max, p, abs),
+        (true, p) if p == 2.0 => variation_with::<true>(base, event, ti, d_max, p, square),
+        (true, p) => variation_with::<true>(base, event, ti, d_max, p, power),
+    }
+}
+
+/// Unmasked variation distances for a candidate block.
+///
+/// The event mean uses ndarray's reduction, each candidate mean a sequential
+/// sum, and terms are grouped as `(w * c) * c` for `p = 2`. These operations
+/// predate the scanner's form and are kept so that [`dist_block`] results
+/// stay bitwise unchanged.
+fn variation_block(
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
+    bases: ArrayView1<'_, i64>,
+    d_max: f64,
+    p: f64,
+) -> Array1<f64> {
+    let two_dmax = 2.0 * d_max;
+    if p == 2.0 {
+        variation_block_with(event, ti, bases, f64::sqrt, |weight, diff| {
+            let c = diff / two_dmax;
+            weight * c * c
+        })
+    } else if p == 1.0 {
+        variation_block_with(
+            event,
+            ti,
+            bases,
+            |x| x,
+            |weight, diff| weight * (diff / two_dmax).abs(),
+        )
+    } else {
+        let inv_p = p.recip();
+        variation_block_with(
+            event,
+            ti,
+            bases,
+            |x| x.powf(inv_p),
+            |weight, diff| weight * (diff / two_dmax).abs().powf(p),
+        )
+    }
+}
+
+#[inline(always)]
+fn variation_block_with(
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
+    bases: ArrayView1<'_, i64>,
+    root: impl Fn(f64) -> f64,
+    term: impl Fn(f64, f64) -> f64,
+) -> Array1<f64> {
+    let n = event.values.len() as f64;
+    let mean = event.values.sum() / n;
+    Array1::from_iter(bases.iter().map(|&base| {
+        let ti_mean = event
+            .lags
+            .iter()
+            .map(|&lag| ti[(base + lag) as usize])
+            .sum::<f64>()
+            / n;
+        let inner = event
+            .values
+            .iter()
+            .zip(event.lags.iter())
+            .zip(event.weights.iter())
+            .fold(0.0_f64, |acc, ((&value, &lag), &weight)| {
+                let diff = (value - mean) - (ti[(base + lag) as usize] - ti_mean);
+                acc + term(weight, diff)
+            });
+        let distance = root(inner);
+        // `f64::min` ignores a NaN operand; keep NaN like NumPy's `minimum`.
+        if distance.is_nan() {
+            distance
+        } else {
+            distance.min(1.0)
+        }
+    }))
+}
+
+/// Inputs to [`dist_block`]: one event scored at a block of TI candidates.
+pub struct BlockInputs<'a> {
+    /// Finite event values.
+    pub values: ArrayView1<'a, f64>,
+    /// Flattened TI; NaN marks a missing value and requires `masked`.
+    pub ti: ArrayView1<'a, f64>,
+    /// Flat TI index of each candidate centre.
+    pub bases: ArrayView1<'a, i64>,
+    /// Flat TI offset of each event position, added to every base.
+    pub lags: ArrayView1<'a, i64>,
+    /// Finite nonnegative weight of each event position.
+    pub weights: ArrayView1<'a, f64>,
+    /// Categorical, Lp or variation metric. Penalty matrices are not supported.
+    pub metric: Metric,
+    /// Skip missing TI values and renormalize by the surviving weight.
+    pub masked: bool,
+    /// Positive normalization range for Lp and variation; ignored otherwise.
+    pub range: f64,
+}
+
+/// Distance of one data event at each candidate centre, in input order.
+///
+/// Uses the scanner's per-candidate arithmetic, except for unmasked
+/// variation, which keeps its historical block arithmetic. Masked
+/// candidates without support are $+\infty$. Returns an error for
+/// inconsistent lengths, out-of-bounds gathers, invalid weights or values,
+/// a nonpositive range or exponent, or a penalty metric.
+pub fn dist_block(inputs: &BlockInputs<'_>) -> Result<Array1<f64>, MpsError> {
+    let BlockInputs {
+        values,
+        ti,
+        bases,
+        lags,
+        weights,
+        metric,
+        masked,
+        range,
+    } = *inputs;
+    let continuous = match metric {
+        Metric::Lp { p } | Metric::Variation { p } => Some((range, p)),
+        Metric::Categorical | Metric::CategoricalPenalty { .. } => None,
+    };
+    validate_block_inputs(values, ti, bases, lags, weights, masked, continuous)?;
+    let event = EventView {
+        values,
+        lags,
+        weights,
+    };
+    with_ti_row!(TiRow::new(ti), row, {
+        let distances =
+            match metric {
+                Metric::Categorical => Array1::from_iter(
+                    bases
+                        .iter()
+                        .map(|&base| categorical_candidate_distance(base, event, row, masked)),
+                ),
+                Metric::Lp { p } => Array1::from_iter(bases.iter().map(|&base| {
+                    continuous_candidate_distance(base, event, row, range, p, masked)
+                })),
+                Metric::Variation { p } if !masked => variation_block(event, row, bases, range, p),
+                Metric::Variation { p } => {
+                    Array1::from_iter(bases.iter().map(|&base| {
+                        variation_candidate_distance(base, event, row, range, p, true)
+                    }))
+                }
+                Metric::CategoricalPenalty { .. } => {
+                    return Err("MPS block distances do not support penalty matrices".into())
+                }
+            };
+        Ok(distances)
+    })
 }
 
 #[cfg(test)]
@@ -794,6 +444,101 @@ mod tests {
     use super::*;
     use approx::assert_abs_diff_eq;
     use ndarray::array;
+
+    type Values = Array1<f64>;
+    type Indices = Array1<i64>;
+
+    fn event<'a>(values: &'a Values, lags: &'a Indices, weights: &'a Values) -> EventView<'a> {
+        EventView {
+            values: values.view(),
+            lags: lags.view(),
+            weights: weights.view(),
+        }
+    }
+
+    /// Validated block distances; panics on invalid test inputs.
+    fn block(
+        metric: Metric,
+        masked: bool,
+        range: f64,
+        arrays: (
+            ArrayView1<'_, f64>,
+            ArrayView1<'_, f64>,
+            ArrayView1<'_, i64>,
+        ),
+        lags: ArrayView1<'_, i64>,
+        weights: ArrayView1<'_, f64>,
+    ) -> Array1<f64> {
+        let (values, ti, bases) = arrays;
+        dist_block(&BlockInputs {
+            values,
+            ti,
+            bases,
+            lags,
+            weights,
+            metric,
+            masked,
+            range,
+        })
+        .expect("valid block inputs")
+    }
+
+    // Named forms of the former per-metric block helpers.
+    macro_rules! named_block {
+        ($name:ident, $masked:expr, $metric:expr) => {
+            fn $name(
+                values: ArrayView1<'_, f64>,
+                ti: ArrayView1<'_, f64>,
+                bases: ArrayView1<'_, i64>,
+                lags: ArrayView1<'_, i64>,
+                weights: ArrayView1<'_, f64>,
+            ) -> Array1<f64> {
+                block($metric, $masked, 1.0, (values, ti, bases), lags, weights)
+            }
+        };
+        ($name:ident, $masked:expr, $metric:expr, range) => {
+            fn $name(
+                values: ArrayView1<'_, f64>,
+                ti: ArrayView1<'_, f64>,
+                bases: ArrayView1<'_, i64>,
+                lags: ArrayView1<'_, i64>,
+                weights: ArrayView1<'_, f64>,
+                range: f64,
+            ) -> Array1<f64> {
+                block($metric, $masked, range, (values, ti, bases), lags, weights)
+            }
+        };
+        ($name:ident, $masked:expr, $metric:ident, range, p) => {
+            fn $name(
+                values: ArrayView1<'_, f64>,
+                ti: ArrayView1<'_, f64>,
+                bases: ArrayView1<'_, i64>,
+                lags: ArrayView1<'_, i64>,
+                weights: ArrayView1<'_, f64>,
+                range: f64,
+                p: f64,
+            ) -> Array1<f64> {
+                block(
+                    Metric::$metric { p },
+                    $masked,
+                    range,
+                    (values, ti, bases),
+                    lags,
+                    weights,
+                )
+            }
+        };
+    }
+    named_block!(dist_block_categorical, false, Metric::Categorical);
+    named_block!(dist_block_categorical_masked, true, Metric::Categorical);
+    named_block!(dist_block_l1, false, Metric::Lp { p: 1.0 }, range);
+    named_block!(dist_block_l1_masked, true, Metric::Lp { p: 1.0 }, range);
+    named_block!(dist_block_l2, false, Metric::Lp { p: 2.0 }, range);
+    named_block!(dist_block_l2_masked, true, Metric::Lp { p: 2.0 }, range);
+    named_block!(dist_block_lp, false, Lp, range, p);
+    named_block!(dist_block_lp_masked, true, Lp, range, p);
+    named_block!(dist_block_variation, false, Variation, range, p);
+    named_block!(dist_block_variation_masked, true, Variation, range, p);
 
     #[test]
     fn categorical_exact_match() {
@@ -888,106 +633,6 @@ mod tests {
         );
         assert_abs_diff_eq!(d[0], 0.0, epsilon = 1e-12);
         assert_abs_diff_eq!(d[1], 1.0, epsilon = 1e-12);
-    }
-
-    #[test]
-    fn categorical_rayon_matches_serial_for_thread_counts_and_sizes() {
-        let n_lags = 16_usize;
-        let de_sim = Array1::from_iter((0..n_lags).map(|index| (index % 3) as f64));
-        let lag_flat = Array1::from_iter((0..n_lags).map(|index| index as i64));
-        let weights = Array1::from_elem(n_lags, 1.0 / n_lags as f64);
-
-        let mut thread_counts = vec![1_usize, 2, 4];
-        thread_counts.push(
-            std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1),
-        );
-        thread_counts.sort_unstable();
-        thread_counts.dedup();
-
-        for candidate_count in [1_usize, 7, 256, 4095, 4096, 4097] {
-            let ti_flat = Array1::from_iter(
-                (0..candidate_count * n_lags).map(|index| ((index / 5) % 3) as f64),
-            );
-            let base_flat =
-                Array1::from_iter((0..candidate_count).map(|index| (index * n_lags) as i64));
-            let expected = dist_block_categorical(
-                de_sim.view(),
-                ti_flat.view(),
-                base_flat.view(),
-                lag_flat.view(),
-                weights.view(),
-            );
-
-            for &thread_count in &thread_counts {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(thread_count)
-                    .build()
-                    .expect("test Rayon pool");
-                let actual = pool.install(|| {
-                    dist_block_categorical_rayon(
-                        de_sim.view(),
-                        ti_flat.view(),
-                        base_flat.view(),
-                        lag_flat.view(),
-                        weights.view(),
-                    )
-                });
-                assert_eq!(actual, expected);
-            }
-        }
-    }
-
-    #[test]
-    fn categorical_masked_rayon_matches_serial_for_thread_counts() {
-        let n_lags = 12_usize;
-        let candidate_count = 513_usize;
-        let de_sim = Array1::from_iter((0..n_lags).map(|index| (index % 4) as f64));
-        let lag_flat = Array1::from_iter((0..n_lags).map(|index| index as i64));
-        let weights = Array1::from_elem(n_lags, 1.0 / n_lags as f64);
-        let ti_flat = Array1::from_iter((0..candidate_count * n_lags).map(|index| {
-            if index % 17 == 0 {
-                f64::NAN
-            } else {
-                ((index / 7) % 4) as f64
-            }
-        }));
-        let base_flat =
-            Array1::from_iter((0..candidate_count).map(|index| (index * n_lags) as i64));
-        let expected = dist_block_categorical_masked(
-            de_sim.view(),
-            ti_flat.view(),
-            base_flat.view(),
-            lag_flat.view(),
-            weights.view(),
-        );
-
-        let mut thread_counts = vec![1_usize, 2, 4];
-        thread_counts.push(
-            std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1),
-        );
-        thread_counts.sort_unstable();
-        thread_counts.dedup();
-
-        for thread_count in thread_counts {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(thread_count)
-                .build()
-                .expect("test Rayon pool");
-            let actual = pool.install(|| {
-                dist_block_categorical_masked_rayon(
-                    de_sim.view(),
-                    ti_flat.view(),
-                    base_flat.view(),
-                    lag_flat.view(),
-                    weights.view(),
-                )
-            });
-            assert_eq!(actual, expected);
-        }
     }
 
     #[test]
@@ -1101,14 +746,13 @@ mod tests {
         let ti_flat = array![0.0_f64, 0.0_f64];
         let lag_flat = array![0_i64, 1_i64];
         let weights = array![0.5_f64, 0.5_f64];
-        let penalty = [0.0, 0.5, 0.3, 0.0]; // T[sim, ti], ncat=2
-                                            // node0: 0.5 * T[0,0]=0 ; node1: 0.5 * T[1,0]=0.5*0.3=0.15 -> 0.15
+        // T[sim, ti] with ncat = 2. Node 0 costs 0.5 * T[0, 0] = 0 and node 1
+        // costs 0.5 * T[1, 0] = 0.15.
+        let penalty = [0.0, 0.5, 0.3, 0.0];
         let d = categorical_penalty_candidate_distance(
             0,
-            de_sim.view(),
-            ti_flat.view(),
-            lag_flat.view(),
-            weights.view(),
+            event(&de_sim, &lag_flat, &weights),
+            &ti_flat.view(),
             &penalty,
             0,
             2,
@@ -1127,10 +771,8 @@ mod tests {
         let penalty = [0.0, 1.0, 1.0, 0.0];
         let pen = categorical_penalty_candidate_distance(
             0,
-            de_sim.view(),
-            ti_flat.view(),
-            lag_flat.view(),
-            weights.view(),
+            event(&de_sim, &lag_flat, &weights),
+            &ti_flat.view(),
             &penalty,
             0,
             2,
@@ -1138,10 +780,9 @@ mod tests {
         );
         let plain = categorical_candidate_distance(
             0,
-            de_sim.view(),
-            ti_flat.view(),
-            lag_flat.view(),
-            weights.view(),
+            event(&de_sim, &lag_flat, &weights),
+            &ti_flat.view(),
+            false,
         );
         assert_abs_diff_eq!(pen, plain, epsilon = 1e-12);
     }
@@ -1703,8 +1344,9 @@ mod tests {
 
     #[test]
     fn variation_masked_nonfinite_aggregate_is_excluded() {
-        let de_sim = array![0.0_f64, 2.0_f64];
-        let ti_flat = array![f64::INFINITY, 1.0_f64];
+        // Finite extremes overflow both means; centering then yields NaN.
+        let de_sim = array![1.7e308_f64, 1.7e308_f64];
+        let ti_flat = array![1.7e308_f64, 1.7e308_f64];
         let base_flat = array![0_i64];
         let lag_flat = array![0_i64, 1_i64];
         let weights = array![0.5_f64, 0.5_f64];
@@ -1798,10 +1440,10 @@ mod tests {
 
     #[test]
     fn variation_nonfinite_input_propagates_nan_like_numpy() {
-        // A TI event containing infinity has an infinite mean; centering then
-        // produces NaN. NumPy propagates that NaN through its final clamp.
-        let de_sim = array![0.0_f64, 1.0_f64];
-        let ti_flat = array![0.0_f64, f64::INFINITY];
+        // Finite extremes overflow both means; centering then produces NaN.
+        // NumPy propagates that NaN through its final clamp.
+        let de_sim = array![1.7e308_f64, 1.7e308_f64];
+        let ti_flat = array![1.7e308_f64, 1.7e308_f64];
         let base_flat = array![0_i64];
         let lag_flat = array![0_i64, 1_i64];
         let weights = array![0.5_f64, 0.5_f64];
@@ -1815,5 +1457,41 @@ mod tests {
             2.0,
         );
         assert!(d[0].is_nan());
+    }
+
+    #[test]
+    fn block_rejects_invalid_inputs_without_panicking() {
+        let values = array![0.0_f64];
+        let lags = array![0_i64];
+        let weights = array![1.0_f64];
+        let bases = array![0_i64];
+        let call = |ti: &Values, metric, masked, range, weights: &Values| {
+            dist_block(&BlockInputs {
+                values: values.view(),
+                ti: ti.view(),
+                bases: bases.view(),
+                lags: lags.view(),
+                weights: weights.view(),
+                metric,
+                masked,
+                range,
+            })
+        };
+        let ti = array![1.0_f64];
+        assert!(call(
+            &array![f64::INFINITY],
+            Metric::Categorical,
+            true,
+            1.0,
+            &weights
+        )
+        .is_err());
+        assert!(call(&array![f64::NAN], Metric::Categorical, false, 1.0, &weights).is_err());
+        assert!(call(&ti, Metric::Lp { p: 2.0 }, false, f64::NAN, &weights).is_err());
+        assert!(call(&ti, Metric::Variation { p: 0.0 }, false, 1.0, &weights).is_err());
+        assert!(call(&ti, Metric::Categorical, false, 1.0, &array![-1.0]).is_err());
+        let penalty = Metric::CategoricalPenalty { offset: 0, ncat: 1 };
+        assert!(call(&ti, penalty, false, 1.0, &weights).is_err());
+        assert!(call(&ti, Metric::Categorical, false, 1.0, &weights).is_ok());
     }
 }
