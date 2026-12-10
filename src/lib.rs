@@ -1,12 +1,13 @@
 //! GSTools-Core
 //!
 //! `gstools_core` is a Rust implementation of the core algorithms of [GSTools].
-//! At the moment, it is a drop in replacement for the Cython code included in GSTools.
+//! It provides the native backend for GSTools.
 //!
 //! This crate includes
 //! - [randomization methods](field) for the random field generation
 //! - the [matrix operations](krige) of the kriging methods
 //! - the [variogram estimation](variogram)
+//! - [Direct Sampling simulation and cleanup](mps_engine) for multiple-point statistics
 //!
 //! [GSTools]: https://github.com/GeoStat-Framework/GSTools
 
@@ -28,12 +29,7 @@ mod gstools_core {
     use crate::krige::{calculator_field_krige, calculator_field_krige_and_variance};
     #[pymodule_export]
     use crate::mps_bindings::{
-        mps_api_version_py, mps_cleanup_pass_py, mps_dist_block_cat_masked_py,
-        mps_dist_block_cat_py, mps_dist_block_cat_rayon_py, mps_dist_block_l1_masked_py,
-        mps_dist_block_l1_py, mps_dist_block_l2_masked_py, mps_dist_block_l2_py,
-        mps_dist_block_lp_masked_py, mps_dist_block_lp_py, mps_dist_block_variation_masked_py,
-        mps_dist_block_variation_py, mps_rayon_num_threads_py, mps_scan_node_cat_py,
-        mps_scan_node_py, mps_simulate_py,
+        mps_api_version_py, mps_cleanup_pass_py, mps_dist_block_py, mps_simulate_py,
     };
     use crate::variogram::{
         variogram_directional, variogram_ma_structured, variogram_structured,

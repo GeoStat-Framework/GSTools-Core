@@ -1,30 +1,37 @@
 //! Rust-owned Direct Sampling simulation engine.
 //!
-//! Python supplies path and random-number generation. This module owns the per-node computation and a
-//! deterministic level scheduler: neighbour selection, search-window
-//! construction, candidate scanning, retrieval, variation adjustment, and SG
-//! writes. Nodes in one dependency level are independent and may be evaluated
-//! by one simulation-local Rayon pool; their results are committed in path
-//! order after the level completes.
+//! The caller supplies the path and the random numbers. This module owns the
+//! per-node computation and a deterministic level scheduler: neighbour
+//! selection, search-window construction, candidate scanning, retrieval,
+//! variation adjustment, and SG writes. Nodes in one dependency level are
+//! independent and may be evaluated by one simulation-local Rayon pool; their
+//! results are committed in path order after the level completes.
 
 mod input;
 mod node;
 mod schedule;
 
-use input::{Domain, PassInputs};
-use ndarray::{Array2, ArrayView1, ArrayView2, ArrayView3};
+use crate::mps::MpsError;
+use input::PreparedPass;
+pub use input::{
+    Grid, PassInputs, PathInputs, SearchParams, TrainingImages, VariableConfig, Variables,
+    ZoneInputs,
+};
+use ndarray::{Array2, ArrayView1};
 use node::simulate_node;
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use schedule::{
-    build_cleanup_levels, build_cleanup_neighbor_cache, build_neighbor_cache, CachedNode,
+    build_cleanup_levels, build_cleanup_neighbor_cache, build_neighbor_cache, group_levels,
+    CachedNode,
 };
 
 /// Result and scheduler diagnostics from one Rust-owned simulation.
 pub struct SimulationOutput {
     /// Simulated variables as C-order rows, shape `(n_variables, sg_size)`.
     pub fields: Array2<f64>,
-    /// Number of strict windows that required the established partial fallback.
+    /// Number of variable events that did not fit the TI under the strict
+    /// boundary policy and were cut to their leading lags that fit.
     pub strict_fallback_count: usize,
     /// Number of deterministic dependency levels executed.
     pub level_count: usize,
@@ -36,6 +43,20 @@ pub struct SimulationOutput {
     pub collapsed_lag_count: usize,
 }
 
+/// Result and diagnostics from one cleanup pass.
+pub struct CleanupOutput {
+    /// Refreshed variables as C-order rows, shape `(n_variables, sg_size)`.
+    pub fields: Array2<f64>,
+    /// Number of variable events that did not fit the TI under the strict
+    /// boundary policy and were cut to their leading lags that fit.
+    pub strict_fallback_count: usize,
+    /// Transformed event lags removed because multiple SG lags collapsed.
+    pub collapsed_lag_count: usize,
+    /// Effective Rayon worker count after the measured small-path cutoff.
+    pub used_threads: usize,
+}
+
+/// C-order strides. Valid for shapes whose product was checked to fit `i64`.
 fn c_strides(shape: ArrayView1<'_, i64>) -> Vec<i64> {
     let mut strides = vec![1_i64; shape.len()];
     for axis in (0..shape.len().saturating_sub(1)).rev() {
@@ -44,284 +65,36 @@ fn c_strides(shape: ArrayView1<'_, i64>) -> Vec<i64> {
     strides
 }
 
-fn flat_index(coords: &[i64], strides: &[i64]) -> usize {
-    flat_index_iter(coords.iter().copied(), strides)
-}
-
-fn flat_index_iter(coords: impl Iterator<Item = i64>, strides: &[i64]) -> usize {
-    coords
-        .zip(strides.iter())
-        .map(|(coordinate, &stride)| coordinate * stride)
-        .sum::<i64>() as usize
-}
-
-/// Run one complete MPS simulation with a deterministic scheduler.
+/// Run one complete Direct Sampling simulation with deterministic level scheduling.
 ///
-/// Python supplies the simulation path and per-node random values so seeded
-/// behavior follows the frontend random-stream contract. Rust owns all
-/// per-node work. The
-/// path-derived neighbour graph is converted to fixed dependency levels;
-/// nodes inside one level are independent, calculated in parallel, and then
-/// committed in path order. Candidate/lag reductions remain sequential.
-///
-/// `max_radius` uses `NaN` to represent Python's `None`. `metric_kinds` uses
-/// `0` for categorical, `1` for continuous Lp, `2` for variation, and `3` for
-/// categorical with a per-variable penalty matrix.
-/// `partial_boundary == false` means strict mode with the established partial
-/// fallback when the complete event cannot fit.
-///
-/// # Arguments
-///
-/// * `ti` – Float64 TI rows, shape `(n_variables, ti_size)`.
-/// * `ti_shape` – Shared TI shape.
-/// * `initial_fields` – Initial SG rows with unknown cells as `NaN`.
-/// * `conditioned` – Conditioning mask, shape matching `initial_fields`.
-/// * `sim_shape` – Shared SG shape.
-/// * `path` – Pre-generated unknown-node path, shape `(n_nodes, dim)`.
-/// * `lag_matrices` – Optional per-node SG-to-TI matrices, shape `(n_nodes, dim, dim)`;
-///   an empty first axis selects the stationary identity path.
-/// * `u_start` – Per-node scan-start uniforms.
-/// * `u_fallback` – Per-node fallback uniforms, shape `(n_nodes, dim)`.
-/// * `offsets` – Canonically ordered nonzero SG offsets.
-/// * `n_neighbors` – Maximum event size per variable.
-/// * `max_radius` – Radius per variable (`NaN` means unlimited).
-/// * `variable_weights` – Normalized multivariate weights.
-/// * `metric_kinds` – Distance kind per variable.
-/// * `has_nan`: compatibility flags, one per variable. Missingness is recomputed
-///   from the actual TI of each domain.
-/// * `d_max` – Continuous normalization ranges.
-/// * `p_norm` – Lp or variation exponent per variable.
-/// * `threshold` – Best within the capped candidate budget when zero;
-///   strict early acceptance for a positive DS threshold.
-/// * `scan_fraction` – Candidate budget relative to selected TI size, capped
-///   to the valid window; cleanup effort may produce a value above one.
-/// * `distance_power` – Spatial event-weight exponent.
-/// * `cond_weight` – Conditioning-event weight multiplier.
-/// * `partial_boundary` – Select partial instead of strict-first geometry.
-/// * `num_threads` – Size of the one simulation-local Rayon pool.
-///
-/// # Returns
-///
-/// Simulated fields plus deterministic scheduler diagnostics, or an error for
-/// inconsistent internal inputs or a generated `NaN` value.
-#[allow(clippy::too_many_arguments)]
-pub fn simulate_engine(
-    ti: ArrayView2<'_, f64>,
-    ti_shape: ArrayView1<'_, i64>,
-    initial_fields: ArrayView2<'_, f64>,
-    conditioned: ArrayView2<'_, u8>,
-    sim_shape: ArrayView1<'_, i64>,
-    path: ArrayView2<'_, i64>,
-    lag_matrices: ArrayView3<'_, f64>,
-    u_start: ArrayView1<'_, f64>,
-    u_fallback: ArrayView2<'_, f64>,
-    offsets: ArrayView2<'_, i64>,
-    n_neighbors: ArrayView1<'_, i64>,
-    max_radius: ArrayView1<'_, f64>,
-    variable_weights: ArrayView1<'_, f64>,
-    metric_kinds: ArrayView1<'_, i64>,
-    has_nan: ArrayView1<'_, u8>,
-    d_max: ArrayView1<'_, f64>,
-    p_norm: ArrayView1<'_, f64>,
-    penalty_flat: ArrayView1<'_, f64>,
-    penalty_offsets: ArrayView1<'_, i64>,
-    penalty_ncat: ArrayView1<'_, i64>,
-    threshold: f64,
-    scan_fraction: f64,
-    random_scan: bool,
-    distance_power: ArrayView1<'_, f64>,
-    cond_weight: ArrayView1<'_, f64>,
-    partial_boundary: bool,
-    num_threads: usize,
-    zone_ti: ArrayView2<'_, f64>,
-    zone_offsets: ArrayView1<'_, i64>,
-    zone_shapes: ArrayView2<'_, i64>,
-    zone_d_max: ArrayView2<'_, f64>,
-    node_domain: ArrayView1<'_, i64>,
-    active_mask: Option<ArrayView1<'_, u8>>,
-) -> Result<SimulationOutput, String> {
-    let inputs = PassInputs {
-        ti,
-        ti_shape,
-        fields: initial_fields,
-        conditioned,
-        sim_shape,
-        path,
-        lag_matrices,
-        u_start,
-        u_fallback,
-        offsets,
-        n_neighbors,
-        max_radius,
-        variable_weights,
-        metric_kinds,
-        has_nan,
-        d_max,
-        p_norm,
-        penalty_flat,
-        penalty_offsets,
-        penalty_ncat,
-        threshold,
-        scan_fraction,
-        random_scan,
-        distance_power,
-        cond_weight,
-        partial_boundary,
-        zone_ti,
-        zone_offsets,
-        zone_shapes,
-        zone_d_max,
-        node_domain,
-        active_mask,
-    };
+/// Independent nodes read the same grid snapshot and commit in path order.
+/// Returns a controlled error for malformed grouped inputs or nonfinite output.
+pub fn simulate_engine(inputs: &PassInputs<'_>) -> Result<SimulationOutput, MpsError> {
     let mode = PassMode::Simulation;
-    let domains = inputs.prepare(mode)?;
-    let cache = build_neighbor_cache(
-        path,
-        sim_shape,
-        offsets,
-        conditioned,
-        n_neighbors,
-        max_radius,
-        active_mask,
-    );
-    let level_count = cache
-        .iter()
-        .map(|node| node.level)
-        .max()
-        .map_or(0, |level| level + 1);
-    let mut levels = vec![Vec::new(); level_count];
-    for (node, cached) in cache.iter().enumerate() {
-        levels[cached.level].push(node);
-    }
-    let max_ready_width = levels.iter().map(Vec::len).max().unwrap_or(0);
-    let output = run_pass(&inputs, &domains, &cache, &levels, num_threads, mode)?;
+    let pass = inputs.prepare(mode)?;
+    let (cache, node_level) = build_neighbor_cache(&pass);
+    let levels = group_levels(&node_level);
+    let output = run_pass(&pass, &cache, &levels, mode)?;
     Ok(SimulationOutput {
         fields: output.fields,
         strict_fallback_count: output.strict_fallback_count,
-        level_count,
-        max_ready_width,
+        level_count: levels.len(),
+        max_ready_width: levels.iter().map(Vec::len).max().unwrap_or(0),
         used_threads: output.used_threads,
         collapsed_lag_count: output.collapsed_lag_count,
     })
 }
 
-/// Run one deterministic post-processing (cleanup) pass (Meerschman et al.
-/// 2013, Sect. 4).
+/// Run a deterministic Gauss–Seidel cleanup pass over a complete active field.
 ///
-/// Re-simulates every node of `path` against an already-complete field as a
-/// Gauss-Seidel sweep: each node reads the refreshed values of earlier-visited
-/// neighbours and the stale values of later ones, so one pass refines the
-/// realization instead of redrawing it. The sweep is expressed as the
-/// position-oriented dependency DAG of `build_cleanup_levels` and run with
-/// the same level scheduler as [`simulate_engine`], so the output is
-/// **bit-identical for any `num_threads`** (serial == parallel).
-///
-/// Each node's non-conditioned variables are its scan targets (their stale
-/// value suppressed as a self-constraint via `simulate_node`'s `cleanup`
-/// mode); conditioned (hard) variables are never rewritten and still act as
-/// `h = 0` collocated constraints. The search config (TI, metrics, weights,
-/// `n_neighbors`, `scan_fraction`, penalties) is the caller's *effective*
-/// post-pass config, so a `metric_kinds`/paste-rule override (e.g.
-/// variation↔Lp) takes effect here, including the variation mean-shift which
-/// `simulate_node` keys off `metric_kinds`.
-///
-/// `fields_in` is the complete current field; the returned array is the updated
-/// field. Arguments mirror [`simulate_engine`]; `path` is this pass's
-/// eligible-node visit order and `u_start`/`u_fallback` are its per-node draws.
-/// Returns the field plus the strict-fallback count, collapsed-lag count, and
-/// the effective thread count after the small-path cutoff.
-#[allow(clippy::too_many_arguments)]
-pub fn cleanup_pass_engine(
-    ti: ArrayView2<'_, f64>,
-    ti_shape: ArrayView1<'_, i64>,
-    fields_in: ArrayView2<'_, f64>,
-    conditioned: ArrayView2<'_, u8>,
-    sim_shape: ArrayView1<'_, i64>,
-    path: ArrayView2<'_, i64>,
-    lag_matrices: ArrayView3<'_, f64>,
-    u_start: ArrayView1<'_, f64>,
-    u_fallback: ArrayView2<'_, f64>,
-    offsets: ArrayView2<'_, i64>,
-    n_neighbors: ArrayView1<'_, i64>,
-    max_radius: ArrayView1<'_, f64>,
-    variable_weights: ArrayView1<'_, f64>,
-    metric_kinds: ArrayView1<'_, i64>,
-    has_nan: ArrayView1<'_, u8>,
-    d_max: ArrayView1<'_, f64>,
-    p_norm: ArrayView1<'_, f64>,
-    penalty_flat: ArrayView1<'_, f64>,
-    penalty_offsets: ArrayView1<'_, i64>,
-    penalty_ncat: ArrayView1<'_, i64>,
-    threshold: f64,
-    scan_fraction: f64,
-    random_scan: bool,
-    distance_power: ArrayView1<'_, f64>,
-    cond_weight: ArrayView1<'_, f64>,
-    partial_boundary: bool,
-    num_threads: usize,
-    zone_ti: ArrayView2<'_, f64>,
-    zone_offsets: ArrayView1<'_, i64>,
-    zone_shapes: ArrayView2<'_, i64>,
-    zone_d_max: ArrayView2<'_, f64>,
-    node_domain: ArrayView1<'_, i64>,
-    active_mask: Option<ArrayView1<'_, u8>>,
-) -> Result<(Array2<f64>, usize, usize, usize), String> {
-    let inputs = PassInputs {
-        ti,
-        ti_shape,
-        fields: fields_in,
-        conditioned,
-        sim_shape,
-        path,
-        lag_matrices,
-        u_start,
-        u_fallback,
-        offsets,
-        n_neighbors,
-        max_radius,
-        variable_weights,
-        metric_kinds,
-        has_nan,
-        d_max,
-        p_norm,
-        penalty_flat,
-        penalty_offsets,
-        penalty_ncat,
-        threshold,
-        scan_fraction,
-        random_scan,
-        distance_power,
-        cond_weight,
-        partial_boundary,
-        zone_ti,
-        zone_offsets,
-        zone_shapes,
-        zone_d_max,
-        node_domain,
-        active_mask,
-    };
+/// Inputs describe this pass's visit order, draws and effective metric configuration.
+pub fn cleanup_pass_engine(inputs: &PassInputs<'_>) -> Result<CleanupOutput, MpsError> {
     let mode = PassMode::Cleanup;
-    let domains = inputs.prepare(mode)?;
+    let pass = inputs.prepare(mode)?;
     // One neighbour cache feeds both the dependency DAG and the per-node scan.
-    let cache = build_cleanup_neighbor_cache(
-        path,
-        sim_shape,
-        offsets,
-        n_neighbors,
-        max_radius,
-        ti.nrows(),
-        active_mask,
-    );
-    let (levels, _level_count, _max_width) = build_cleanup_levels(&cache, path, sim_shape);
-
-    let output = run_pass(&inputs, &domains, &cache, &levels, num_threads, mode)?;
-    Ok((
-        output.fields,
-        output.strict_fallback_count,
-        output.collapsed_lag_count,
-        output.used_threads,
-    ))
+    let cache = build_cleanup_neighbor_cache(&pass);
+    let levels = group_levels(&build_cleanup_levels(&cache, &pass.positions));
+    run_pass(&pass, &cache, &levels, mode)
 }
 
 #[derive(Clone, Copy)]
@@ -336,24 +109,18 @@ impl PassMode {
     }
 }
 
-struct PassOutput {
-    fields: Array2<f64>,
-    strict_fallback_count: usize,
-    collapsed_lag_count: usize,
-    used_threads: usize,
-}
+/// Paths below this many visits stay serial: building and waking a pool
+/// regressed the measured 256-node case.
+const MIN_PARALLEL_NODES: usize = 512;
 
 fn run_pass(
-    inputs: &PassInputs<'_>,
-    domains: &[Domain<'_>],
+    inputs: &PreparedPass<'_>,
     cache: &[CachedNode],
     levels: &[Vec<usize>],
-    num_threads: usize,
     mode: PassMode,
-) -> Result<PassOutput, String> {
-    // Building/waking a pool regressed the measured 256-node small case. Keep
-    // paths below 512 nodes serial to avoid pool setup overhead.
-    let used_threads = if num_threads > 1 && inputs.path.nrows() >= 512 {
+) -> Result<CleanupOutput, MpsError> {
+    let num_threads = inputs.search.num_threads;
+    let used_threads = if num_threads > 1 && inputs.path_flat.len() >= MIN_PARALLEL_NODES {
         num_threads
     } else {
         1
@@ -373,13 +140,13 @@ fn run_pass(
         PassMode::Simulation => "simulation",
         PassMode::Cleanup => "cleanup",
     };
-    let mut fields = inputs.fields.to_owned();
+    let mut fields = inputs.grid.fields.to_owned();
     let mut strict_fallback_count = 0_usize;
     let mut collapsed_lag_count = 0_usize;
     for ready in levels {
-        let calculate = |node: &usize| {
-            let domain = &domains[inputs.node_domain[*node] as usize];
-            simulate_node(*node, &cache[*node], fields.view(), inputs, domain, mode)
+        let calculate = |&node: &usize| {
+            let domain = &inputs.domains[inputs.path_domain[node]];
+            simulate_node(node, &cache[node], fields.view(), inputs, domain, mode)
         };
         let results: Vec<_> = if let Some(pool) = &pool {
             pool.install(|| ready.par_iter().map(calculate).collect())
@@ -387,8 +154,10 @@ fn run_pass(
             ready.iter().map(calculate).collect()
         };
         // All nodes in a level read the same snapshot. Commit in ready-node
-        // order after the serial or indexed-parallel calculation finishes.
+        // order after the serial or indexed-parallel calculation finishes, so
+        // the first error in path order is reported at any thread count.
         for result in results {
+            let result = result?;
             strict_fallback_count += result.strict_fallback_count;
             collapsed_lag_count += result.collapsed_lag_count;
             for (variable, value) in result.values {
@@ -396,14 +165,15 @@ fn run_pass(
                     return Err(format!(
                         "{pass} produced a non-finite value for variable {variable} at flat node {}",
                         result.flat
-                    ));
+                    )
+                    .into());
                 }
                 fields[(variable, result.flat)] = value;
             }
         }
     }
 
-    Ok(PassOutput {
+    Ok(CleanupOutput {
         fields,
         strict_fallback_count,
         collapsed_lag_count,
@@ -414,51 +184,62 @@ fn run_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::{array, Array1, Array3};
+    use crate::mps::Metric;
+    use ndarray::{array, Array1};
 
-    fn categorical_fixture(num_threads: usize) -> SimulationOutput {
-        simulate_engine(
-            array![[0.0, 1.0, 1.0, 0.0]].view(),
-            array![4_i64].view(),
-            array![[0.0, f64::NAN, f64::NAN]].view(),
-            array![[1_u8, 0, 0]].view(),
-            array![3_i64].view(),
-            array![[1_i64], [2_i64]].view(),
-            Array3::<f64>::zeros((0, 1, 1)).view(),
-            array![0.0, 0.5].view(),
-            array![[0.25], [0.75]].view(),
-            array![[-1_i64], [1_i64]].view(),
-            array![1_i64].view(),
-            array![f64::NAN].view(),
-            array![1.0].view(),
-            array![0_i64].view(),
-            array![0_u8].view(),
-            array![1.0].view(),
-            array![1.0].view(),
-            Array1::<f64>::zeros(0).view(),
-            array![0_i64].view(),
-            array![0_i64].view(),
-            0.0,
-            1.0,
-            false,
-            array![0.0].view(),
-            array![1.0].view(),
-            false,
-            num_threads,
-            Array2::<f64>::zeros((1, 0)).view(),
-            array![0_i64].view(),
-            Array2::<i64>::zeros((0, 1)).view(),
-            Array2::<f64>::zeros((0, 1)).view(),
-            array![0_i64, 0_i64].view(),
-            None,
-        )
+    fn categorical_fixture(num_threads: usize, nodes: usize) -> SimulationOutput {
+        let visit = (1..=nodes).step_by(2).chain((2..=nodes).step_by(2));
+        let path = Array2::from_shape_vec((nodes, 1), visit.map(|i| i as i64).collect()).unwrap();
+        let initial =
+            Array2::from_shape_fn((1, nodes + 1), |(_, i)| if i == 0 { 0.0 } else { f64::NAN });
+        let hard = Array2::from_shape_fn(initial.dim(), |(_, i)| u8::from(i == 0));
+        simulate_engine(&PassInputs {
+            training: TrainingImages {
+                rows: array![[0.0, 1.0, 1.0, 0.0]].view(),
+                shape: array![4_i64].view(),
+                ranges: array![1.0].view(),
+                zones: None,
+            },
+            grid: Grid {
+                fields: initial.view(),
+                conditioned: hard.view(),
+                shape: array![(nodes + 1) as i64].view(),
+                active_mask: None,
+            },
+            path: PathInputs {
+                coords: path.view(),
+                lag_matrices: None,
+                u_start: Array1::from_shape_fn(nodes, |i| (i % 7) as f64 / 7.0).view(),
+                u_fallback: Array2::from_elem((nodes, 1), 0.25).view(),
+                domain: Array1::zeros(nodes).view(),
+            },
+            offsets: array![[-1_i64], [1_i64]].view(),
+            variables: Variables {
+                configs: &[VariableConfig {
+                    n_neighbors: 1,
+                    max_radius: None,
+                    weight: 1.0,
+                    metric: Metric::Categorical,
+                    distance_power: 0.0,
+                    cond_weight: 1.0,
+                }],
+                penalty: Array1::<f64>::zeros(0).view(),
+            },
+            search: SearchParams {
+                threshold: 0.0,
+                scan_fraction: 1.0,
+                random_scan: false,
+                partial_boundary: false,
+                num_threads,
+            },
+        })
         .expect("valid fixture")
     }
 
     #[test]
     fn stationary_engine_preserves_conditioning_and_is_thread_independent() {
-        let serial = categorical_fixture(1);
-        let parallel = categorical_fixture(4);
+        let serial = categorical_fixture(1, 2);
+        let parallel = categorical_fixture(4, 2);
         assert_eq!(serial.fields, parallel.fields);
         assert_eq!(serial.fields[(0, 0)], 0.0);
         assert!(serial.fields.iter().all(|value| value.is_finite()));
@@ -466,44 +247,82 @@ mod tests {
         assert_eq!(parallel.used_threads, 1);
     }
 
+    #[test]
+    fn scheduler_is_thread_independent_at_parallel_cutoff() {
+        for nodes in [
+            MIN_PARALLEL_NODES - 1,
+            MIN_PARALLEL_NODES,
+            MIN_PARALLEL_NODES + 1,
+        ] {
+            let serial = categorical_fixture(1, nodes);
+            let requested_parallel = categorical_fixture(4, nodes);
+            assert_eq!(serial.used_threads, 1);
+            assert_eq!(
+                requested_parallel.used_threads,
+                if nodes < MIN_PARALLEL_NODES { 1 } else { 4 }
+            );
+            assert!(serial.max_ready_width > 1);
+            assert_eq!(serial.fields, requested_parallel.fields);
+            assert_eq!(serial.level_count, requested_parallel.level_count);
+            assert_eq!(serial.max_ready_width, requested_parallel.max_ready_width);
+            assert_eq!(
+                serial.strict_fallback_count,
+                requested_parallel.strict_fallback_count
+            );
+            assert_eq!(
+                serial.collapsed_lag_count,
+                requested_parallel.collapsed_lag_count
+            );
+        }
+    }
+
     fn cleanup_fixture(u_start: Array1<f64>, num_threads: usize) -> (Array2<f64>, usize, usize) {
-        let (fields, strict, collapsed, _used) = cleanup_pass_engine(
-            array![[0.0, 1.0, 1.0, 0.0]].view(),
-            array![4_i64].view(),
-            array![[0.0, 0.0, 1.0]].view(),
-            array![[1_u8, 0, 0]].view(),
-            array![3_i64].view(),
-            array![[1_i64], [2_i64]].view(),
-            Array3::<f64>::zeros((0, 1, 1)).view(),
-            u_start.view(),
-            array![[0.25], [0.75]].view(),
-            array![[-1_i64], [1_i64]].view(),
-            array![1_i64].view(),
-            array![f64::NAN].view(),
-            array![1.0].view(),
-            array![0_i64].view(),
-            array![0_u8].view(),
-            array![1.0].view(),
-            array![1.0].view(),
-            Array1::<f64>::zeros(0).view(),
-            array![0_i64].view(),
-            array![0_i64].view(),
-            0.0,
-            1.0,
-            false,
-            array![0.0].view(),
-            array![1.0].view(),
-            false,
-            num_threads,
-            Array2::<f64>::zeros((1, 0)).view(),
-            array![0_i64].view(),
-            Array2::<i64>::zeros((0, 1)).view(),
-            Array2::<f64>::zeros((0, 1)).view(),
-            array![0_i64, 0_i64].view(),
-            None,
-        )
+        let output = cleanup_pass_engine(&PassInputs {
+            training: TrainingImages {
+                rows: array![[0.0, 1.0, 1.0, 0.0]].view(),
+                shape: array![4_i64].view(),
+                ranges: array![1.0].view(),
+                zones: None,
+            },
+            grid: Grid {
+                fields: array![[0.0, 0.0, 1.0]].view(),
+                conditioned: array![[1_u8, 0, 0]].view(),
+                shape: array![3_i64].view(),
+                active_mask: None,
+            },
+            path: PathInputs {
+                coords: array![[1_i64], [2_i64]].view(),
+                lag_matrices: None,
+                u_start: u_start.view(),
+                u_fallback: array![[0.25], [0.75]].view(),
+                domain: array![0_i64, 0_i64].view(),
+            },
+            offsets: array![[-1_i64], [1_i64]].view(),
+            variables: Variables {
+                configs: &[VariableConfig {
+                    n_neighbors: 1,
+                    max_radius: None,
+                    weight: 1.0,
+                    metric: Metric::Categorical,
+                    distance_power: 0.0,
+                    cond_weight: 1.0,
+                }],
+                penalty: Array1::<f64>::zeros(0).view(),
+            },
+            search: SearchParams {
+                threshold: 0.0,
+                scan_fraction: 1.0,
+                random_scan: false,
+                partial_boundary: false,
+                num_threads,
+            },
+        })
         .expect("valid cleanup fixture");
-        (fields, strict, collapsed)
+        (
+            output.fields,
+            output.strict_fallback_count,
+            output.collapsed_lag_count,
+        )
     }
 
     #[test]
@@ -517,6 +336,94 @@ mod tests {
         assert_eq!(fields, array![[0.0, 1.0, 1.0]]);
         assert_eq!(strict, 0);
         assert_eq!(collapsed, 0);
+    }
+
+    /// Cleanup over `nodes + 1` cells, visiting odd cells and then even cells.
+    fn wide_cleanup(num_threads: usize, nodes: usize) -> (CleanupOutput, usize) {
+        let visit = (1..=nodes).step_by(2).chain((2..=nodes).step_by(2));
+        let path = Array2::from_shape_vec((nodes, 1), visit.map(|i| i as i64).collect()).unwrap();
+        let fields = Array2::from_shape_fn((1, nodes + 1), |(_, i)| ((i / 3) % 2) as f64);
+        let hard = Array2::from_shape_fn(fields.dim(), |(_, i)| u8::from(i == 0));
+        let shape = array![(nodes + 1) as i64];
+        let u_start = Array1::from_shape_fn(nodes, |i| (i % 7) as f64 / 7.0);
+        let u_fallback = Array2::from_elem((nodes, 1), 0.25);
+        let domain = Array1::zeros(nodes);
+        let ti = array![[0.0, 0.0, 1.0, 1.0, 1.0, 0.0]];
+        let ti_shape = array![6_i64];
+        let ranges = array![1.0];
+        let offsets = array![[-1_i64], [1_i64]];
+        let penalty = Array1::<f64>::zeros(0);
+        let configs = [VariableConfig {
+            n_neighbors: 2,
+            max_radius: None,
+            weight: 1.0,
+            metric: Metric::Categorical,
+            distance_power: 0.0,
+            cond_weight: 1.0,
+        }];
+        let inputs = PassInputs {
+            training: TrainingImages {
+                rows: ti.view(),
+                shape: ti_shape.view(),
+                ranges: ranges.view(),
+                zones: None,
+            },
+            grid: Grid {
+                fields: fields.view(),
+                conditioned: hard.view(),
+                shape: shape.view(),
+                active_mask: None,
+            },
+            path: PathInputs {
+                coords: path.view(),
+                lag_matrices: None,
+                u_start: u_start.view(),
+                u_fallback: u_fallback.view(),
+                domain: domain.view(),
+            },
+            offsets: offsets.view(),
+            variables: Variables {
+                configs: &configs,
+                penalty: penalty.view(),
+            },
+            search: SearchParams {
+                threshold: 0.0,
+                scan_fraction: 1.0,
+                random_scan: false,
+                partial_boundary: false,
+                num_threads,
+            },
+        };
+        let pass = inputs.prepare(PassMode::Cleanup).unwrap();
+        let cache = build_cleanup_neighbor_cache(&pass);
+        let levels = group_levels(&build_cleanup_levels(&cache, &pass.positions));
+        let width = levels.iter().map(Vec::len).max().unwrap_or(0);
+        (cleanup_pass_engine(&inputs).unwrap(), width)
+    }
+
+    #[test]
+    fn cleanup_is_thread_independent_around_parallel_cutoff() {
+        for nodes in [
+            MIN_PARALLEL_NODES - 1,
+            MIN_PARALLEL_NODES,
+            2 * MIN_PARALLEL_NODES,
+        ] {
+            let (serial, width) = wide_cleanup(1, nodes);
+            assert!(width > 1);
+            assert_eq!(serial.used_threads, 1);
+            for threads in [2, 4] {
+                let (parallel, _) = wide_cleanup(threads, nodes);
+                let expected = if nodes < MIN_PARALLEL_NODES {
+                    1
+                } else {
+                    threads
+                };
+                assert_eq!(parallel.used_threads, expected);
+                assert_eq!(serial.fields, parallel.fields);
+                assert_eq!(serial.strict_fallback_count, parallel.strict_fallback_count);
+                assert_eq!(serial.collapsed_lag_count, parallel.collapsed_lag_count);
+            }
+        }
     }
 
     #[test]

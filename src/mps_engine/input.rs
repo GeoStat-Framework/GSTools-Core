@@ -1,68 +1,88 @@
-use super::{c_strides, flat_index_iter, PassMode};
+use super::schedule::{OffsetTable, PositionMap};
+use super::{c_strides, PassMode};
+use crate::mps::{penalty_slice, Metric, MpsError};
 use ndarray::{s, Array1, ArrayView1, ArrayView2, ArrayView3, Axis};
+use std::borrow::Cow;
 
-fn checked_shape_size(shape: ArrayView1<'_, i64>) -> Result<usize, String> {
+fn checked_shape_size(shape: ArrayView1<'_, i64>) -> Result<usize, MpsError> {
     if shape.is_empty() || shape.iter().any(|&s| s <= 0) {
         return Err("MPS dimensions must be nonempty and positive".into());
     }
     shape.iter().try_fold(1_usize, |size, &s| {
-        size.checked_mul(s as usize)
+        usize::try_from(s)
+            .ok()
+            .and_then(|extent| size.checked_mul(extent))
             .filter(|&n| n <= i64::MAX as usize)
             .ok_or_else(|| "MPS shape product overflow".into())
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Validate configuration and return the visit position of every scheduled cell.
 fn validate_engine_configuration(
-    ti_shape: ArrayView1<'_, i64>,
-    sim_shape: ArrayView1<'_, i64>,
-    fields: ArrayView2<'_, f64>,
-    conditioned: ArrayView2<'_, u8>,
-    path: ArrayView2<'_, i64>,
-    offsets: ArrayView2<'_, i64>,
-    matrices: ArrayView3<'_, f64>,
-    neighbors: ArrayView1<'_, i64>,
-    radius: ArrayView1<'_, f64>,
-    weights: ArrayView1<'_, f64>,
-    metrics: ArrayView1<'_, i64>,
-    ranges: ArrayView1<'_, f64>,
-    exponents: ArrayView1<'_, f64>,
-    penalty: ArrayView1<'_, f64>,
-    penalty_offsets: ArrayView1<'_, i64>,
-    penalty_ncat: ArrayView1<'_, i64>,
-    distance_power: ArrayView1<'_, f64>,
-    cond_weight: ArrayView1<'_, f64>,
-    threshold: f64,
-    scan_fraction: f64,
-    cleanup: bool,
-    active_mask: Option<ArrayView1<'_, u8>>,
-) -> Result<(), String> {
+    inputs: &PassInputs<'_>,
+    mode: PassMode,
+    path_flat: &[usize],
+) -> Result<PositionMap, MpsError> {
+    let PassInputs {
+        training:
+            TrainingImages {
+                shape: ti_shape,
+                ranges,
+                ..
+            },
+        grid:
+            Grid {
+                shape: sim_shape,
+                fields,
+                conditioned,
+                active_mask,
+            },
+        path: PathInputs { lag_matrices, .. },
+        variables: Variables { configs, penalty },
+        search:
+            SearchParams {
+                threshold,
+                scan_fraction,
+                ..
+            },
+        offsets,
+    } = *inputs;
+    let cleanup = mode.is_cleanup();
     if ti_shape.len() != sim_shape.len() {
         return Err("MPS TI and simulation dimensionality must agree".into());
     }
-    if neighbors.iter().any(|&n| n <= 0) {
+    if configs.iter().any(|config| config.n_neighbors == 0) {
         return Err("MPS neighbor counts must be positive".into());
     }
-    if radius
-        .iter()
-        .any(|r| !r.is_nan() && (!r.is_finite() || *r <= 0.0))
-    {
-        return Err("MPS radii must be positive finite values or NaN (unlimited)".into());
+    if configs.iter().any(|config| {
+        config
+            .max_radius
+            .is_some_and(|r| !r.is_finite() || r <= 0.0)
+    }) {
+        return Err("MPS radii must be positive finite values or None (unlimited)".into());
     }
-    crate::mps::validate_weights(weights)?;
-    crate::mps::validate_metric_descriptors(
-        metrics,
-        ranges,
-        exponents,
-        penalty,
-        penalty_offsets,
-        penalty_ncat,
-    )?;
-    if distance_power
-        .iter()
-        .chain(cond_weight.iter())
-        .any(|&v| !v.is_finite() || v < 0.0)
-        || !threshold.is_finite()
+    // Preserve ndarray's weight-validation reduction as well as the separate
+    // active-event reduction in the node scanner.
+    let weights = Array1::from_iter(configs.iter().map(|config| config.weight));
+    crate::mps::validate_weights(weights.view())?;
+    for (config, &range) in configs.iter().zip(ranges.iter()) {
+        let exponent = match config.metric {
+            Metric::Lp { p } | Metric::Variation { p } => p,
+            _ => 1.0,
+        };
+        if !range.is_finite() || range <= 0.0 || !exponent.is_finite() || exponent <= 0.0 {
+            return Err("MPS ranges and exponents must be finite and positive".into());
+        }
+        if let Metric::CategoricalPenalty { offset, ncat } = config.metric {
+            crate::mps::validate_penalty(penalty, offset, ncat)?;
+        }
+    }
+    if configs.iter().any(|config| {
+        !config.distance_power.is_finite()
+            || config.distance_power < 0.0
+            || !config.cond_weight.is_finite()
+            || config.cond_weight < 0.0
+    }) || !threshold.is_finite()
         || threshold < 0.0
         || !scan_fraction.is_finite()
         || scan_fraction <= 0.0
@@ -73,12 +93,8 @@ fn validate_engine_configuration(
         if mask.len() != fields.ncols() || mask.iter().any(|&v| v > 1) {
             return Err("MPS active mask must be boolean and match the flattened grid".into());
         }
-        let strides = c_strides(sim_shape);
-        for coords in path.rows() {
-            let flat = flat_index_iter(coords.iter().copied(), &strides);
-            if mask[flat] == 0 {
-                return Err("MPS path must not visit inactive cells".into());
-            }
+        if path_flat.iter().any(|&flat| mask[flat] == 0) {
+            return Err("MPS path must not visit inactive cells".into());
         }
     }
     for ((variable, flat), value) in fields.indexed_iter() {
@@ -97,26 +113,16 @@ fn validate_engine_configuration(
     {
         return Err("MPS hard mask must be boolean and hard values finite".into());
     }
-    let mut seen = std::collections::HashSet::with_capacity(path.nrows());
-    for row in path.rows() {
-        if !seen.insert(row.to_vec()) {
-            return Err("MPS path must not contain duplicate nodes".into());
-        }
-    }
+    let positions = PositionMap::new(path_flat, fields.ncols())
+        .ok_or("MPS path must not contain duplicate nodes")?;
     if !cleanup {
-        let strides = c_strides(sim_shape);
-        let scheduled: std::collections::HashSet<usize> = path
-            .rows()
-            .into_iter()
-            .map(|row| flat_index_iter(row.iter().copied(), &strides))
-            .collect();
         for (variable, row) in fields.rows().into_iter().enumerate() {
             for (flat, value) in row.iter().enumerate() {
                 if value.is_nan()
                     && active_mask.is_none_or(|mask| mask[flat] != 0)
-                    && !scheduled.contains(&flat)
+                    && positions.get(flat).is_none()
                 {
-                    return Err(format!("MPS undefined initial value for variable {variable} is absent from the path"));
+                    return Err(format!("MPS undefined initial value for variable {variable} is absent from the path").into());
                 }
             }
         }
@@ -141,7 +147,7 @@ fn validate_engine_configuration(
         }
         previous_norm = norm;
     }
-    if matrices.iter().any(|v| !v.is_finite()) {
+    if lag_matrices.is_some_and(|matrices| matrices.iter().any(|v| !v.is_finite())) {
         return Err("MPS lag transforms must be finite".into());
     }
     // Bounds keep rounded transformed offsets, their spread and subsequent
@@ -155,7 +161,10 @@ fn validate_engine_configuration(
     if stationary_bound > i64::MAX as f64 / 4.0 {
         return Err("MPS flattened lag arithmetic overflow".into());
     }
-    for matrix in matrices.outer_iter() {
+    for matrix in lag_matrices
+        .iter()
+        .flat_map(|matrices| matrices.outer_iter())
+    {
         for row in matrix.rows() {
             let bound: f64 = row
                 .iter()
@@ -167,193 +176,298 @@ fn validate_engine_configuration(
             }
         }
     }
-    Ok(())
+    Ok(positions)
 }
 
-/// Validate the *contents* (not just the shapes) that the engines will index
-/// or that must be finite, returning a controlled error instead of letting a
-/// later out-of-bounds access can panic. NaN is the legitimate missing-value
-/// marker and is allowed; only
-/// infinities are rejected in the TI data.
-fn validate_engine_inputs(
-    path: ArrayView2<'_, i64>,
-    sim_shape: ArrayView1<'_, i64>,
-    u_start: ArrayView1<'_, f64>,
-    u_fallback: ArrayView2<'_, f64>,
-    ti: ArrayView2<'_, f64>,
-    zone_ti: ArrayView2<'_, f64>,
-) -> Result<(), String> {
-    for coords in path.rows() {
-        for axis in 0..sim_shape.len() {
-            if coords[axis] < 0 || coords[axis] >= sim_shape[axis] {
-                return Err("MPS path coordinate out of simulation-grid bounds".to_owned());
-            }
-        }
-    }
+/// Validate path coordinates and uniforms, then flatten the path once.
+fn validate_path(inputs: &PassInputs<'_>, grid_strides: &[usize]) -> Result<Vec<usize>, MpsError> {
+    let PathInputs {
+        coords: path,
+        u_start,
+        u_fallback,
+        ..
+    } = inputs.path;
+    let sim_shape = inputs.grid.shape;
+    let out_of_bounds = || MpsError::from("MPS path coordinate out of simulation-grid bounds");
+    let path_flat = path
+        .rows()
+        .into_iter()
+        .map(|coords| {
+            coords
+                .iter()
+                .zip(sim_shape.iter())
+                .zip(grid_strides)
+                .try_fold(0_usize, |flat, ((&coordinate, &extent), &stride)| {
+                    if coordinate >= extent {
+                        return None;
+                    }
+                    let term = usize::try_from(coordinate).ok()?.checked_mul(stride)?;
+                    flat.checked_add(term)
+                })
+                .ok_or_else(out_of_bounds)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if u_start
         .iter()
         .chain(u_fallback.iter())
         .any(|&u| !(0.0..1.0).contains(&u))
     {
-        return Err("MPS random uniforms must lie in [0, 1)".to_owned());
+        return Err("MPS random uniforms must lie in [0, 1)".into());
     }
-    if ti.iter().chain(zone_ti.iter()).any(|&v| v.is_infinite()) {
-        return Err("MPS training image contains a non-finite (infinite) value".to_owned());
-    }
-    Ok(())
+    Ok(path_flat)
 }
 
 /// Validated view and missing-data metadata for one training image.
 pub(super) struct Domain<'a> {
+    pub(super) strides: Vec<i64>,
+    pub(super) size: usize,
     pub(super) ti: ArrayView2<'a, f64>,
     pub(super) shape: ArrayView1<'a, i64>,
     pub(super) d_max: ArrayView1<'a, f64>,
-    pub(super) finite_all: Vec<usize>,
-    pub(super) ti_has_nan: bool,
-    pub(super) has_nan: Array1<u8>,
+    /// Jointly defined cells in ascending flat order; `None` for a complete TI.
+    pub(super) joint_valid: Option<Vec<usize>>,
+    /// Whether each variable's row contains a missing value.
+    pub(super) has_nan: Vec<bool>,
 }
 
 /// Domain 0 is the primary TI. The remaining domains borrow slices of the
-/// packed zone buffers. Validate every slice before computing missingness.
-#[allow(clippy::too_many_arguments)]
-fn build_domains<'a>(
-    ti: ArrayView2<'a, f64>,
-    ti_shape: ArrayView1<'a, i64>,
-    d_max: ArrayView1<'a, f64>,
-    zone_ti: ArrayView2<'a, f64>,
-    zone_offsets: ArrayView1<'_, i64>,
-    zone_shapes: ArrayView2<'a, i64>,
-    zone_d_max: ArrayView2<'a, f64>,
-    variable_count: usize,
-) -> Result<Vec<Domain<'a>>, String> {
-    if zone_offsets.is_empty()
-        || zone_offsets[0] != 0
-        || zone_offsets
+/// packed zone buffers. Validate every slice, then read each domain once in
+/// logical row-major order to reject infinities and record missing values.
+fn build_domains<'a>(training: TrainingImages<'a>) -> Result<Vec<Domain<'a>>, MpsError> {
+    let TrainingImages {
+        rows: ti,
+        shape: ti_shape,
+        ranges: d_max,
+        zones,
+    } = training;
+    let variable_count = ti.nrows();
+    let mut views = vec![(ti, ti_shape, d_max)];
+    if let Some(ZoneInputs {
+        rows: zone_ti,
+        offsets: zone_offsets,
+        shapes: zone_shapes,
+        ranges: zone_d_max,
+    }) = zones
+    {
+        let offsets = zone_offsets
             .iter()
-            .any(|&x| x < 0 || x as usize > zone_ti.ncols())
-        || zone_offsets[zone_offsets.len() - 1] as usize != zone_ti.ncols()
-        || zone_d_max.iter().any(|x| !x.is_finite() || *x <= 0.0)
-    {
-        return Err("invalid MPS zone offsets or ranges".into());
-    }
-    let n_zones = zone_offsets.len().saturating_sub(1);
-    if zone_shapes.dim() != (n_zones, ti_shape.len())
-        || zone_d_max.dim() != (n_zones, variable_count)
-        || (n_zones > 0 && zone_ti.nrows() != variable_count)
-    {
-        return Err("inconsistent MPS zone array shapes".to_owned());
-    }
-    let mut views = Vec::with_capacity(n_zones + 1);
-    views.push((ti, ti_shape, d_max));
-    for zone in 0..n_zones {
-        let lo = zone_offsets[zone] as usize;
-        let hi = zone_offsets[zone + 1] as usize;
-        let shape = zone_shapes.index_axis_move(Axis(0), zone);
-        if hi < lo || hi > zone_ti.ncols() || (hi - lo) != checked_shape_size(shape)? {
-            return Err("inconsistent MPS zone TI offsets/shape".to_owned());
+            .map(|&x| {
+                usize::try_from(x)
+                    .ok()
+                    .filter(|&index| index <= zone_ti.ncols())
+            })
+            .collect::<Option<Vec<_>>>();
+        let Some(offsets) = offsets.filter(|offsets| {
+            offsets.first() == Some(&0)
+                && offsets.last() == Some(&zone_ti.ncols())
+                && zone_d_max.iter().all(|x| x.is_finite() && *x > 0.0)
+        }) else {
+            return Err("invalid MPS zone offsets or ranges".into());
+        };
+        let n_zones = zone_offsets.len().saturating_sub(1);
+        if zone_shapes.dim() != (n_zones, ti_shape.len())
+            || zone_d_max.dim() != (n_zones, variable_count)
+            || zone_ti.nrows() != variable_count
+        {
+            return Err("inconsistent MPS zone array shapes".into());
         }
-        views.push((
-            zone_ti.slice_move(s![.., lo..hi]),
-            shape,
-            zone_d_max.index_axis_move(Axis(0), zone),
-        ));
+        for zone in 0..n_zones {
+            let (lo, hi) = (offsets[zone], offsets[zone + 1]);
+            let shape = zone_shapes.index_axis_move(Axis(0), zone);
+            if hi < lo || hi > zone_ti.ncols() || (hi - lo) != checked_shape_size(shape)? {
+                return Err("inconsistent MPS zone TI offsets/shape".into());
+            }
+            views.push((
+                zone_ti.slice_move(s![.., lo..hi]),
+                shape,
+                zone_d_max.index_axis_move(Axis(0), zone),
+            ));
+        }
     }
     views
         .into_iter()
         .map(|(ti, shape, d_max)| {
-            let ti_has_nan = ti.iter().any(|value| value.is_nan());
-            let finite_all: Vec<usize> = (0..ti.ncols())
-                .filter(|&flat| (0..variable_count).all(|v| !ti[(v, flat)].is_nan()))
-                .collect();
-            if ti_has_nan && finite_all.is_empty() {
-                return Err("training image has no jointly defined cell".to_owned());
+            let size = ti.ncols();
+            let mut has_nan = vec![false; variable_count];
+            let mut missing: Option<Vec<bool>> = None;
+            for (row, row_has_nan) in ti.rows().into_iter().zip(has_nan.iter_mut()) {
+                for (flat, &value) in row.iter().enumerate() {
+                    if value.is_nan() {
+                        *row_has_nan = true;
+                        missing.get_or_insert_with(|| vec![false; size])[flat] = true;
+                    } else if value.is_infinite() {
+                        return Err(
+                            "MPS training image contains a non-finite (infinite) value".into()
+                        );
+                    }
+                }
             }
-            let has_nan = Array1::from_iter(
-                (0..variable_count)
-                    .map(|v| u8::from((0..ti.ncols()).any(|flat| ti[(v, flat)].is_nan()))),
-            );
+            let joint_valid =
+                missing.map(|missing| (0..size).filter(|&flat| !missing[flat]).collect::<Vec<_>>());
+            if joint_valid.as_ref().is_some_and(Vec::is_empty) {
+                return Err("training image has no jointly defined cell".into());
+            }
             Ok(Domain {
+                strides: c_strides(shape),
+                size,
                 ti,
                 shape,
                 d_max,
-                finite_all,
-                ti_has_nan,
+                joint_valid,
                 has_nan,
             })
         })
         .collect()
 }
 
-pub(super) struct PassInputs<'a> {
-    pub(super) ti: ArrayView2<'a, f64>,
-    pub(super) ti_shape: ArrayView1<'a, i64>,
-    pub(super) fields: ArrayView2<'a, f64>,
-    pub(super) conditioned: ArrayView2<'a, u8>,
-    pub(super) sim_shape: ArrayView1<'a, i64>,
-    pub(super) path: ArrayView2<'a, i64>,
-    pub(super) lag_matrices: ArrayView3<'a, f64>,
-    pub(super) u_start: ArrayView1<'a, f64>,
-    pub(super) u_fallback: ArrayView2<'a, f64>,
-    pub(super) offsets: ArrayView2<'a, i64>,
-    pub(super) n_neighbors: ArrayView1<'a, i64>,
-    pub(super) max_radius: ArrayView1<'a, f64>,
-    pub(super) variable_weights: ArrayView1<'a, f64>,
-    pub(super) metric_kinds: ArrayView1<'a, i64>,
-    pub(super) has_nan: ArrayView1<'a, u8>,
-    pub(super) d_max: ArrayView1<'a, f64>,
-    pub(super) p_norm: ArrayView1<'a, f64>,
-    pub(super) penalty_flat: ArrayView1<'a, f64>,
-    pub(super) penalty_offsets: ArrayView1<'a, i64>,
-    pub(super) penalty_ncat: ArrayView1<'a, i64>,
-    pub(super) threshold: f64,
-    pub(super) scan_fraction: f64,
-    pub(super) random_scan: bool,
-    pub(super) distance_power: ArrayView1<'a, f64>,
-    pub(super) cond_weight: ArrayView1<'a, f64>,
-    pub(super) partial_boundary: bool,
-    pub(super) zone_ti: ArrayView2<'a, f64>,
-    pub(super) zone_offsets: ArrayView1<'a, i64>,
-    pub(super) zone_shapes: ArrayView2<'a, i64>,
-    pub(super) zone_d_max: ArrayView2<'a, f64>,
-    pub(super) node_domain: ArrayView1<'a, i64>,
-    pub(super) active_mask: Option<ArrayView1<'a, u8>>,
+/// Packed training images and ranges for domains 1 and above.
+#[derive(Clone, Copy)]
+pub struct ZoneInputs<'a> {
+    /// TI rows in variable order, with zone columns concatenated.
+    pub rows: ArrayView2<'a, f64>,
+    /// Cumulative column offsets, starting at zero and covering all columns.
+    pub offsets: ArrayView1<'a, i64>,
+    /// One positive C-order grid shape per zone.
+    pub shapes: ArrayView2<'a, i64>,
+    /// One row of normalization ranges per zone.
+    pub ranges: ArrayView2<'a, f64>,
+}
+
+/// Primary training image (domain zero) and optional additional domains.
+#[derive(Clone, Copy)]
+pub struct TrainingImages<'a> {
+    /// Training image as one flattened C-order row per variable.
+    pub rows: ArrayView2<'a, f64>,
+    /// Positive training-grid dimensions.
+    pub shape: ArrayView1<'a, i64>,
+    /// Per-variable normalization range in the primary domain.
+    pub ranges: ArrayView1<'a, f64>,
+    /// Additional packed training images, if supplied.
+    pub zones: Option<ZoneInputs<'a>>,
+}
+
+/// Simulation-grid inputs for one pass.
+#[derive(Clone, Copy)]
+pub struct Grid<'a> {
+    /// Positive grid dimensions in coordinate order.
+    pub shape: ArrayView1<'a, i64>,
+    /// Initial or complete cleanup fields, flattened in C order by variable.
+    pub fields: ArrayView2<'a, f64>,
+    /// Hard-conditioning mask with the same shape as the fields.
+    pub conditioned: ArrayView2<'a, u8>,
+    /// Optional flat active-cell mask, with bytes restricted to zero and one.
+    pub active_mask: Option<ArrayView1<'a, u8>>,
+}
+
+/// Nodes and their preassigned random draws and geometry.
+#[derive(Clone, Copy)]
+pub struct PathInputs<'a> {
+    /// Unique visited grid coordinates, in visit order.
+    pub coords: ArrayView2<'a, i64>,
+    /// One scan-start uniform per visit.
+    pub u_start: ArrayView1<'a, f64>,
+    /// One fallback uniform per visit and axis.
+    pub u_fallback: ArrayView2<'a, f64>,
+    /// Domain index per visit, zero for the primary training image.
+    pub domain: ArrayView1<'a, i64>,
+    /// Optional SG-to-TI transforms with shape (visits, dim, dim).
+    pub lag_matrices: Option<ArrayView3<'a, f64>>,
+}
+
+/// Variable settings in the same row order as the grid and training images.
+#[derive(Clone, Copy)]
+pub struct Variables<'a> {
+    /// One descriptor per variable.
+    pub configs: &'a [VariableConfig],
+    /// Packed row-major penalty matrices referenced by categorical metrics.
+    pub penalty: ArrayView1<'a, f64>,
+}
+
+/// Search and scheduling controls for one pass.
+#[derive(Clone, Copy)]
+pub struct SearchParams {
+    /// Zero for best-candidate search with exact-match early exit.
+    pub threshold: f64,
+    /// Fraction of a domain searched before the window caps the budget.
+    pub scan_fraction: f64,
+    /// Use a seeded random candidate prefix.
+    pub random_scan: bool,
+    /// Start with the partial window policy.
+    pub partial_boundary: bool,
+    /// Requested number of workers, subject to the small-path cutoff.
+    pub num_threads: usize,
+}
+
+/// One variable's scoring and neighbourhood settings.
+pub struct VariableConfig {
+    /// Positive maximum number of neighbours.
+    pub n_neighbors: usize,
+    /// Positive search radius in grid units, or unlimited.
+    pub max_radius: Option<f64>,
+    /// Weight in the combined event distance.
+    pub weight: f64,
+    /// Distance metric. Normalization ranges come from the selected domain.
+    pub metric: Metric,
+    /// Spatial event-weight exponent.
+    pub distance_power: f64,
+    /// Weight multiplier for hard conditioning data.
+    pub cond_weight: f64,
+}
+
+pub(super) struct PreparedPass<'a> {
+    pub(super) grid_strides: Vec<usize>,
+    /// C-order grid index of each visit.
+    pub(super) path_flat: Vec<usize>,
+    /// Visit position of each scheduled grid cell.
+    pub(super) positions: PositionMap,
+    /// Training domain of each visit.
+    pub(super) path_domain: Vec<usize>,
+    pub(super) domains: Vec<Domain<'a>>,
+    pub(super) variables: &'a [VariableConfig],
+    pub(super) penalty: Cow<'a, [f64]>,
+    pub(super) grid: Grid<'a>,
+    pub(super) path: PathInputs<'a>,
+    pub(super) search: SearchParams,
+    pub(super) offsets: OffsetTable<'a>,
+}
+
+/// Borrowed inputs to a simulation or cleanup pass.
+pub struct PassInputs<'a> {
+    /// Training images and their per-domain ranges.
+    pub training: TrainingImages<'a>,
+    /// Simulation grid and fields.
+    pub grid: Grid<'a>,
+    /// Preassigned path and random inputs.
+    pub path: PathInputs<'a>,
+    /// Nonzero SG offsets in canonical distance order.
+    pub offsets: ArrayView2<'a, i64>,
+    /// Per-variable settings and penalties.
+    pub variables: Variables<'a>,
+    /// Search and scheduler configuration.
+    pub search: SearchParams,
 }
 
 impl<'a> PassInputs<'a> {
-    pub(super) fn prepare(&self, mode: PassMode) -> Result<Vec<Domain<'a>>, String> {
-        let Self {
-            ti,
-            ti_shape,
+    pub(super) fn prepare(&self, mode: PassMode) -> Result<PreparedPass<'a>, MpsError> {
+        let TrainingImages {
+            rows: ti,
+            shape: ti_shape,
+            ranges,
+            zones,
+        } = self.training;
+        let Grid {
+            shape: sim_shape,
             fields,
             conditioned,
-            sim_shape,
-            path,
-            lag_matrices,
+            ..
+        } = self.grid;
+        let PathInputs {
+            coords,
             u_start,
             u_fallback,
-            offsets,
-            n_neighbors,
-            max_radius,
-            variable_weights,
-            metric_kinds,
-            has_nan,
-            d_max,
-            p_norm,
-            penalty_flat,
-            penalty_offsets,
-            penalty_ncat,
-            threshold,
-            scan_fraction,
-            distance_power,
-            cond_weight,
-            zone_ti,
-            zone_offsets,
-            zone_shapes,
-            zone_d_max,
-            node_domain,
-            active_mask,
-            ..
-        } = *self;
+            domain,
+            lag_matrices,
+        } = self.path;
         let variable_count = ti.nrows();
         let ti_size = checked_shape_size(ti_shape)?;
         let sg_size = checked_shape_size(sim_shape)?;
@@ -361,71 +475,48 @@ impl<'a> PassInputs<'a> {
             || ti.ncols() != ti_size
             || fields.dim() != (variable_count, sg_size)
             || conditioned.dim() != fields.dim()
-            || path.ncols() != sim_shape.len()
-            || (!lag_matrices.is_empty()
-                && lag_matrices.dim() != (path.nrows(), sim_shape.len(), sim_shape.len()))
-            || u_start.len() != path.nrows()
-            || u_fallback.dim() != (path.nrows(), sim_shape.len())
-            || offsets.ncols() != sim_shape.len()
-            || n_neighbors.len() != variable_count
-            || max_radius.len() != variable_count
-            || variable_weights.len() != variable_count
-            || metric_kinds.len() != variable_count
-            || has_nan.len() != variable_count
-            || d_max.len() != variable_count
-            || p_norm.len() != variable_count
-            || distance_power.len() != variable_count
-            || cond_weight.len() != variable_count
-            || penalty_offsets.len() != variable_count
-            || penalty_ncat.len() != variable_count
-            || node_domain.len() != path.nrows()
+            || coords.ncols() != sim_shape.len()
+            || lag_matrices.is_some_and(|matrices| {
+                matrices.dim() != (coords.nrows(), sim_shape.len(), sim_shape.len())
+            })
+            || u_start.len() != coords.nrows()
+            || u_fallback.dim() != (coords.nrows(), sim_shape.len())
+            || self.offsets.ncols() != sim_shape.len()
+            || self.variables.configs.len() != variable_count
+            || ranges.len() != variable_count
+            || domain.len() != coords.nrows()
         {
             return Err(match mode {
                 PassMode::Simulation => "inconsistent MPS simulation-engine array shapes",
                 PassMode::Cleanup => "inconsistent MPS cleanup-engine array shapes",
             }
-            .to_owned());
+            .into());
         }
-        validate_engine_inputs(path, sim_shape, u_start, u_fallback, ti, zone_ti)?;
-        validate_engine_configuration(
-            ti_shape,
-            sim_shape,
-            fields,
-            conditioned,
-            path,
-            offsets,
-            lag_matrices,
-            n_neighbors,
-            max_radius,
-            variable_weights,
-            metric_kinds,
-            d_max,
-            p_norm,
-            penalty_flat,
-            penalty_offsets,
-            penalty_ncat,
-            distance_power,
-            cond_weight,
-            threshold,
-            scan_fraction,
-            mode.is_cleanup(),
-            active_mask,
-        )?;
-
-        // Domain 0 is the primary TI. Every path node supplies a domain ID.
-        let n_zones = zone_offsets.len().saturating_sub(1);
-        if node_domain.iter().any(|&d| d < 0 || d as usize > n_zones) {
-            return Err("inconsistent MPS zone array shapes".to_owned());
-        }
-        build_domains(
-            ti,
-            ti_shape,
-            d_max,
-            zone_ti,
-            zone_offsets,
-            zone_shapes,
-            zone_d_max,
-            variable_count,
-        )
+        let grid_strides = c_strides(sim_shape)
+            .into_iter()
+            .map(|stride| usize::try_from(stride).map_err(|_| "MPS shape product overflow"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let path_flat = validate_path(self, &grid_strides)?;
+        let domains = build_domains(self.training)?;
+        let positions = validate_engine_configuration(self, mode, &path_flat)?;
+        let n_zones = zones.map_or(0, |zones| zones.offsets.len().saturating_sub(1));
+        let path_domain = domain
+            .iter()
+            .map(|&d| usize::try_from(d).ok().filter(|&index| index <= n_zones))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("inconsistent MPS zone array shapes")?;
+        Ok(PreparedPass {
+            grid_strides,
+            path_flat,
+            positions,
+            path_domain,
+            domains,
+            variables: self.variables.configs,
+            penalty: penalty_slice(self.variables.penalty),
+            grid: self.grid,
+            path: self.path,
+            search: self.search,
+            offsets: OffsetTable::new(self.offsets),
+        })
     }
 }

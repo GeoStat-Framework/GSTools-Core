@@ -1,29 +1,18 @@
-//! MPS (Multiple Point Statistics) kernels for Direct Sampling.
+//! Direct Sampling distance kernels and candidate scanner.
 //!
-//! Fused gather and distance functions used by the Rust simulation engine and
-//! retained Python-callable numerical helpers. Kernels read TI candidates via
-//! flat-index arithmetic without allocating a full candidate/event matrix.
-//! Python exports validate buffers before entering these trusted loops.
-//!
-//! The block helpers take one SG event (`de_sim`), a flattened C-order
-//! training image (`ti_flat`), candidate centers (`base_flat`), flat event
-//! offsets (`lag_flat`), and weights aligned to event positions
-//! (`node_weights`). They return one distance per center in input order.
-//! Raw Rust callers must supply valid combined indices `base + lag` and
-//! matching event/lag/weight lengths. The Python entry points validate inputs.
+//! The [engine](crate::mps_engine) scores each data event against TI
+//! candidates by flat-index arithmetic, without materializing a
+//! candidate/event matrix. [`dist_block`] exposes the same per-candidate
+//! distances for a block of candidate centres and validates its inputs.
 
 mod distance;
+mod error;
 mod scan;
 mod validation;
 
-pub use distance::{
-    dist_block_categorical, dist_block_categorical_masked, dist_block_categorical_masked_rayon,
-    dist_block_categorical_rayon, dist_block_l1, dist_block_l1_masked, dist_block_l2,
-    dist_block_l2_masked, dist_block_lp, dist_block_lp_masked, dist_block_variation,
-    dist_block_variation_masked,
-};
-pub use scan::{scan_node, scan_node_categorical};
-pub(crate) use validation::{
-    validate_block_inputs, validate_metric_descriptors, validate_scan_geometry,
-    validate_scan_inputs, validate_weights,
-};
+pub use distance::{dist_block, BlockInputs};
+pub(crate) use distance::{EventView, TiRow};
+pub use error::MpsError;
+pub use scan::Metric;
+pub(crate) use scan::{penalty_slice, scan_prepared, PreparedEvent, ScanOrder, ScanWindow};
+pub(crate) use validation::{validate_penalty, validate_weights};
