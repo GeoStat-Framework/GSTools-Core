@@ -24,7 +24,7 @@ pub(crate) fn validate_block_inputs(
     {
         return Err("MPS block values must be finite (masked TI values may be NaN)".into());
     }
-    validate_weights(weights)?;
+    validate_weights(weights.iter().copied())?;
     if let Some((range, exponent)) = continuous {
         if !range.is_finite() || range <= 0.0 || !exponent.is_finite() || exponent <= 0.0 {
             return Err("MPS continuous range and exponent must be finite and positive".into());
@@ -42,8 +42,15 @@ pub(crate) fn validate_block_inputs(
     Ok(())
 }
 
-pub(crate) fn validate_weights(weights: ArrayView1<'_, f64>) -> Result<(), MpsError> {
-    if weights.iter().any(|w| !w.is_finite() || *w < 0.0) || !weights.sum().is_finite() {
+pub(crate) fn validate_weights(weights: impl IntoIterator<Item = f64>) -> Result<(), MpsError> {
+    let mut sum = 0.0_f64;
+    for weight in weights {
+        if !weight.is_finite() || weight < 0.0 {
+            return Err("MPS weights must be finite, nonnegative, with a finite sum".into());
+        }
+        sum += weight;
+    }
+    if !sum.is_finite() {
         return Err("MPS weights must be finite, nonnegative, with a finite sum".into());
     }
     Ok(())

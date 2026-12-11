@@ -1,4 +1,4 @@
-use super::scan::Metric;
+use super::scan::{normalize, Metric};
 use super::validation::validate_block_inputs;
 use super::MpsError;
 use ndarray::{Array1, ArrayView1};
@@ -69,6 +69,132 @@ fn fold_terms<const MASKED: bool>(
                 }
             },
         )
+}
+
+/// Rejection test of the scan, applied while one variable is scored.
+///
+/// The candidate is ruled out once the combined lower bound
+/// `normalize(prior + weight * root(aggregate))` is finite and reaches
+/// `bound`. The kernels that use it add nonnegative terms in lag order, so a
+/// partial aggregate never exceeds the complete one, and both roots used
+/// (identity and the correctly rounded `sqrt`) are monotone.
+#[derive(Clone, Copy)]
+pub(super) struct Cutoff {
+    pub(super) prior: f64,
+    pub(super) weight: f64,
+    pub(super) total: f64,
+    pub(super) bound: f64,
+}
+
+impl Cutoff {
+    /// A cutoff that never rejects.
+    #[cfg(test)]
+    pub(super) const NONE: Self = Self {
+        prior: 0.0,
+        weight: 1.0,
+        total: 1.0,
+        bound: f64::INFINITY,
+    };
+
+    #[inline(always)]
+    pub(super) fn rejects(&self, distance: f64) -> bool {
+        let lower = normalize(self.prior + self.weight * distance, self.total);
+        lower.is_finite() && lower >= self.bound
+    }
+
+    /// Aggregate below which [`Cutoff::rejects`] cannot hold, with a wide
+    /// margin for rounding. It only decides when the exact test is evaluated.
+    #[inline(always)]
+    fn hint(&self, squared: bool) -> f64 {
+        let target = if self.total > 0.0 && self.total < 1.0 {
+            self.bound * self.total
+        } else {
+            self.bound
+        };
+        let mut cut = (target - self.prior) / self.weight;
+        if squared {
+            cut = cut.max(0.0) * cut.max(0.0);
+        }
+        if cut.is_finite() {
+            cut - cut.abs() * 1e-6
+        } else if cut < 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }
+    }
+}
+
+/// [`fold_terms`] without a mask, stopping once `cutoff` rejects the
+/// candidate. Returns the summed terms, or `None` for a rejected candidate.
+/// With `SQRT` the distance tested is the root of the partial sum.
+#[inline(always)]
+fn fold_terms_pruned<const SQRT: bool>(
+    base: i64,
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
+    cutoff: &Cutoff,
+    term: impl Fn(f64, f64, f64) -> f64,
+) -> Option<f64> {
+    let hint = cutoff.hint(SQRT);
+    let mut aggregate = 0.0_f64;
+    for ((&value, &lag), &weight) in event
+        .values
+        .iter()
+        .zip(event.lags.iter())
+        .zip(event.weights.iter())
+    {
+        aggregate += term(weight, value, ti[(base + lag) as usize]);
+        if aggregate >= hint && cutoff.rejects(if SQRT { aggregate.sqrt() } else { aggregate }) {
+            return None;
+        }
+    }
+    Some(aggregate)
+}
+
+/// Unmasked categorical, penalty, L1 or L2 distance with in-variable
+/// rejection, or `None` when this metric is always scored in full.
+#[inline(always)]
+pub(super) fn pruned_candidate_distance(
+    base: i64,
+    event: EventView<'_>,
+    ti: &(impl Index<usize, Output = f64> + ?Sized),
+    metric: Metric,
+    d_max: f64,
+    penalty: &[f64],
+    cutoff: &Cutoff,
+) -> Option<Option<f64>> {
+    Some(match metric {
+        Metric::Categorical => {
+            fold_terms_pruned::<false>(
+                base,
+                event,
+                ti,
+                cutoff,
+                |w, s, t| {
+                    if s != t {
+                        w
+                    } else {
+                        0.0
+                    }
+                },
+            )
+        }
+        Metric::CategoricalPenalty { offset, ncat } => {
+            fold_terms_pruned::<false>(base, event, ti, cutoff, |w, s, t| {
+                w * penalty_cost(penalty, offset, ncat, s, t)
+            })
+        }
+        Metric::Lp { p: 1.0 } => {
+            fold_terms_pruned::<false>(base, event, ti, cutoff, |w, s, t| w * (s - t).abs() / d_max)
+        }
+        Metric::Lp { p: 2.0 } => fold_terms_pruned::<true>(base, event, ti, cutoff, |w, s, t| {
+            let diff = (s - t) / d_max;
+            w * diff * diff
+        })
+        .map(f64::sqrt),
+        _ => return None,
+    })
 }
 
 /// Weighted categorical mismatch for one candidate.
@@ -291,81 +417,6 @@ pub(super) fn variation_candidate_distance(
     }
 }
 
-/// Unmasked variation distances for a candidate block.
-///
-/// The event mean uses ndarray's reduction, each candidate mean a sequential
-/// sum, and terms are grouped as `(w * c) * c` for `p = 2`. These operations
-/// predate the scanner's form and are kept so that [`dist_block`] results
-/// stay bitwise unchanged.
-fn variation_block(
-    event: EventView<'_>,
-    ti: &(impl Index<usize, Output = f64> + ?Sized),
-    bases: ArrayView1<'_, i64>,
-    d_max: f64,
-    p: f64,
-) -> Array1<f64> {
-    let two_dmax = 2.0 * d_max;
-    if p == 2.0 {
-        variation_block_with(event, ti, bases, f64::sqrt, |weight, diff| {
-            let c = diff / two_dmax;
-            weight * c * c
-        })
-    } else if p == 1.0 {
-        variation_block_with(
-            event,
-            ti,
-            bases,
-            |x| x,
-            |weight, diff| weight * (diff / two_dmax).abs(),
-        )
-    } else {
-        let inv_p = p.recip();
-        variation_block_with(
-            event,
-            ti,
-            bases,
-            |x| x.powf(inv_p),
-            |weight, diff| weight * (diff / two_dmax).abs().powf(p),
-        )
-    }
-}
-
-#[inline(always)]
-fn variation_block_with(
-    event: EventView<'_>,
-    ti: &(impl Index<usize, Output = f64> + ?Sized),
-    bases: ArrayView1<'_, i64>,
-    root: impl Fn(f64) -> f64,
-    term: impl Fn(f64, f64) -> f64,
-) -> Array1<f64> {
-    let n = event.values.len() as f64;
-    let mean = event.values.sum() / n;
-    Array1::from_iter(bases.iter().map(|&base| {
-        let ti_mean = event
-            .lags
-            .iter()
-            .map(|&lag| ti[(base + lag) as usize])
-            .sum::<f64>()
-            / n;
-        let inner = event
-            .values
-            .iter()
-            .zip(event.lags.iter())
-            .zip(event.weights.iter())
-            .fold(0.0_f64, |acc, ((&value, &lag), &weight)| {
-                let diff = (value - mean) - (ti[(base + lag) as usize] - ti_mean);
-                acc + term(weight, diff)
-            });
-        let distance = root(inner);
-        // `f64::min` ignores a NaN operand; keep NaN like NumPy's `minimum`.
-        if distance.is_nan() {
-            distance
-        } else {
-            distance.min(1.0)
-        }
-    }))
-}
-
 /// Inputs to [`dist_block`]: one event scored at a block of TI candidates.
 pub struct BlockInputs<'a> {
     /// Finite event values.
@@ -388,9 +439,8 @@ pub struct BlockInputs<'a> {
 
 /// Distance of one data event at each candidate centre, in input order.
 ///
-/// Uses the scanner's per-candidate arithmetic, except for unmasked
-/// variation, which keeps its historical block arithmetic. Masked
-/// candidates without support are $+\infty$. Returns an error for
+/// Uses the scanner's per-candidate arithmetic. Candidates without
+/// support are $+\infty$. Returns an error for
 /// inconsistent lengths, out-of-bounds gathers, invalid weights or values,
 /// a nonpositive range or exponent, or a penalty metric.
 pub fn dist_block(inputs: &BlockInputs<'_>) -> Result<Array1<f64>, MpsError> {
@@ -425,10 +475,9 @@ pub fn dist_block(inputs: &BlockInputs<'_>) -> Result<Array1<f64>, MpsError> {
                 Metric::Lp { p } => Array1::from_iter(bases.iter().map(|&base| {
                     continuous_candidate_distance(base, event, row, range, p, masked)
                 })),
-                Metric::Variation { p } if !masked => variation_block(event, row, bases, range, p),
                 Metric::Variation { p } => {
                     Array1::from_iter(bases.iter().map(|&base| {
-                        variation_candidate_distance(base, event, row, range, p, true)
+                        variation_candidate_distance(base, event, row, range, p, masked)
                     }))
                 }
                 Metric::CategoricalPenalty { .. } => {

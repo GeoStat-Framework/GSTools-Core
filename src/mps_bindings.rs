@@ -1,63 +1,29 @@
 //! Python adapters for the Direct Sampling native interface.
 
-use crate::mps::{dist_block, BlockInputs, Metric};
+use crate::mps::Metric;
 use crate::mps_engine::{
     cleanup_pass_engine, simulate_engine, Grid, PassInputs, PathInputs, SearchParams,
     TrainingImages, VariableConfig, Variables, ZoneInputs,
 };
+use ndarray::{Array1, Array2};
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+    PyReadwriteArray2,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-type MpsSimulationPyOutput<'py> = (Bound<'py, PyArray2<f64>>, usize, usize, usize, usize, usize);
+/// Strict fallbacks, levels, largest level, workers and collapsed lags.
+type MpsSimulationPyOutput = (usize, usize, usize, usize, usize);
 
-type MpsCleanupPyOutput<'py> = (Bound<'py, PyArray2<f64>>, usize, usize, usize);
+/// Strict fallbacks, collapsed lags and workers.
+type MpsCleanupPyOutput = (usize, usize, usize);
 
-/// MPS callable interface revision for the grouped engine and block distances.
+/// Revision of the MPS native interface: grouped engine inputs with in-place
+/// fields. GSTools checks it before calling the engine.
 #[pyfunction(name = "mps_api_version")]
 pub(crate) fn mps_api_version_py() -> u32 {
-    8
-}
-
-#[derive(FromPyObject)]
-pub(crate) struct PyEvent<'py> {
-    #[pyo3(item)]
-    values: PyReadonlyArray1<'py, f64>,
-    #[pyo3(item)]
-    lags: PyReadonlyArray1<'py, i64>,
-    #[pyo3(item)]
-    weights: PyReadonlyArray1<'py, f64>,
-}
-
-/// Distances of one event at a block of flat TI candidate centres.
-///
-/// `event` holds the values, flat lags and weights. `metric` is a categorical,
-/// Lp or variation descriptor as used by the engine. `d_max` is the positive
-/// range required by continuous metrics.
-#[pyfunction(name = "mps_dist_block")]
-#[pyo3(signature = (event, ti, bases, metric, masked=false, d_max=None))]
-pub(crate) fn mps_dist_block_py<'py>(
-    py: Python<'py>,
-    event: PyEvent<'py>,
-    ti: PyReadonlyArray1<'py, f64>,
-    bases: PyReadonlyArray1<'py, i64>,
-    metric: PyMetric,
-    masked: bool,
-    d_max: Option<f64>,
-) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let distances = dist_block(&BlockInputs {
-        values: event.values.as_array(),
-        ti: ti.as_array(),
-        bases: bases.as_array(),
-        lags: event.lags.as_array(),
-        weights: event.weights.as_array(),
-        metric: metric.into_metric()?,
-        masked,
-        range: d_max.unwrap_or(f64::NAN),
-    })?;
-    Ok(distances.into_pyarray(py))
+    1
 }
 
 #[derive(FromPyObject)]
@@ -89,7 +55,7 @@ pub(crate) struct PyGrid<'py> {
     #[pyo3(item)]
     shape: PyReadonlyArray1<'py, i64>,
     #[pyo3(item)]
-    fields: PyReadonlyArray2<'py, f64>,
+    fields: Bound<'py, PyArray2<f64>>,
     #[pyo3(item)]
     conditioned: PyReadonlyArray2<'py, u8>,
     #[pyo3(item)]
@@ -157,7 +123,7 @@ pub(crate) struct PySearch {
     #[pyo3(item)]
     partial_boundary: bool,
     #[pyo3(item)]
-    num_threads: usize,
+    num_threads: Option<usize>,
 }
 
 impl PyMetric {
@@ -204,6 +170,58 @@ impl PyVariable {
     }
 }
 
+/// Inputs converted at the boundary: `usize` shapes and variable settings.
+struct Converted {
+    ti: Array1<usize>,
+    grid: Array1<usize>,
+    zones: Option<Array2<usize>>,
+    configs: Vec<VariableConfig>,
+    search: SearchParams,
+}
+
+impl Converted {
+    /// A negative extent becomes zero, which validation rejects with the same
+    /// error as any other non-positive extent.
+    fn new(
+        training: &PyTraining<'_>,
+        grid_shape: &PyReadonlyArray1<'_, i64>,
+        configs: Vec<PyVariable>,
+        search: PySearch,
+    ) -> PyResult<Self> {
+        let extent = |&value: &i64| usize::try_from(value).unwrap_or(0);
+        Ok(Self {
+            ti: training.shape.as_array().map(extent),
+            grid: grid_shape.as_array().map(extent),
+            zones: training
+                .zones
+                .as_ref()
+                .map(|zone| zone.shapes.as_array().map(extent)),
+            configs: configs
+                .into_iter()
+                .map(PyVariable::into_config)
+                .collect::<PyResult<_>>()?,
+            search: SearchParams {
+                threshold: search.threshold,
+                scan_fraction: search.scan_fraction,
+                random_scan: search.random_scan,
+                partial_boundary: search.partial_boundary,
+                num_threads: search.num_threads,
+            },
+        })
+    }
+}
+
+/// Borrow the engine's field buffer for writing.
+///
+/// A read-only or already borrowed array is a Python error, not a panic.
+fn writable<'py>(fields: &Bound<'py, PyArray2<f64>>) -> PyResult<PyReadwriteArray2<'py, f64>> {
+    fields.try_readwrite().map_err(|error| {
+        PyValueError::new_err(format!(
+            "MPS grid fields must be a writable float64 array: {error}"
+        ))
+    })
+}
+
 /// Borrow the NumPy inputs of one engine call.
 ///
 /// The engine runs while attached to the interpreter and reads these views
@@ -211,31 +229,32 @@ impl PyVariable {
 /// input arrays from other native threads during the call. The engine
 /// writes only to its own output fields.
 fn pass_inputs<'a>(
+    converted: &'a Converted,
     training: &'a PyTraining<'_>,
-    grid: &'a PyGrid<'_>,
+    conditioned: &'a PyReadonlyArray2<'_, u8>,
+    active_mask: Option<&'a PyReadonlyArray1<'_, u8>>,
     path: &'a PyPath<'_>,
     offsets: &'a PyReadonlyArray2<'_, i64>,
-    configs: &'a [VariableConfig],
     penalty: &'a PyReadonlyArray1<'_, f64>,
-    search: &PySearch,
 ) -> PassInputs<'a> {
     PassInputs {
         training: TrainingImages {
             rows: training.rows.as_array(),
-            shape: training.shape.as_array(),
+            shape: converted.ti.view(),
             ranges: training.ranges.as_array(),
-            zones: training.zones.as_ref().map(|zone| ZoneInputs {
-                rows: zone.rows.as_array(),
-                offsets: zone.offsets.as_array(),
-                shapes: zone.shapes.as_array(),
-                ranges: zone.ranges.as_array(),
-            }),
+            zones: training.zones.as_ref().zip(converted.zones.as_ref()).map(
+                |(zone, zone_shapes)| ZoneInputs {
+                    rows: zone.rows.as_array(),
+                    offsets: zone.offsets.as_array(),
+                    shapes: zone_shapes.view(),
+                    ranges: zone.ranges.as_array(),
+                },
+            ),
         },
         grid: Grid {
-            shape: grid.shape.as_array(),
-            fields: grid.fields.as_array(),
-            conditioned: grid.conditioned.as_array(),
-            active_mask: grid.active_mask.as_ref().map(|mask| mask.as_array()),
+            shape: converted.grid.view(),
+            conditioned: conditioned.as_array(),
+            active_mask: active_mask.map(|mask| mask.as_array()),
         },
         path: PathInputs {
             coords: path.coords.as_array(),
@@ -249,50 +268,47 @@ fn pass_inputs<'a>(
         },
         offsets: offsets.as_array(),
         variables: Variables {
-            configs,
+            configs: &converted.configs,
             penalty: penalty.as_array(),
         },
-        search: SearchParams {
-            threshold: search.threshold,
-            scan_fraction: search.scan_fraction,
-            random_scan: search.random_scan,
-            partial_boundary: search.partial_boundary,
-            num_threads: search.num_threads,
-        },
+        search: converted.search,
     }
 }
 
-fn variable_configs(configs: Vec<PyVariable>) -> PyResult<Vec<VariableConfig>> {
-    configs.into_iter().map(PyVariable::into_config).collect()
-}
-
-/// Run one Direct Sampling simulation and return the field with its diagnostics.
+/// Run one Direct Sampling simulation in place and return its diagnostics.
 ///
-/// The NumPy inputs are read in place, so no other thread may modify them
-/// until the call returns. The result is a new array.
+/// `grid["fields"]` must be a writable float64 array of shape
+/// `(n_variables, sg_size)`; it is simulated in place. The other NumPy inputs
+/// are read in place, so no other thread may modify them until the call
+/// returns. Invalid inputs are rejected before any write.
 #[pyfunction(name = "mps_simulate")]
-pub(crate) fn mps_simulate_py<'py>(
-    py: Python<'py>,
-    training: PyTraining<'py>,
-    grid: PyGrid<'py>,
-    path: PyPath<'py>,
-    offsets: PyReadonlyArray2<'py, i64>,
-    variables: PyVariables<'py>,
+pub(crate) fn mps_simulate_py(
+    training: PyTraining<'_>,
+    grid: PyGrid<'_>,
+    path: PyPath<'_>,
+    offsets: PyReadonlyArray2<'_, i64>,
+    variables: PyVariables<'_>,
     search: PySearch,
-) -> PyResult<MpsSimulationPyOutput<'py>> {
-    let configs = variable_configs(variables.configs)?;
+) -> PyResult<MpsSimulationPyOutput> {
+    let PyGrid {
+        shape,
+        fields,
+        conditioned,
+        active_mask,
+    } = grid;
+    let mut fields = writable(&fields)?;
+    let converted = Converted::new(&training, &shape, variables.configs, search)?;
     let inputs = pass_inputs(
+        &converted,
         &training,
-        &grid,
+        &conditioned,
+        active_mask.as_ref(),
         &path,
         &offsets,
-        &configs,
         &variables.penalty,
-        &search,
     );
-    let output = simulate_engine(&inputs)?;
+    let output = simulate_engine(&inputs, fields.as_array_mut())?;
     Ok((
-        output.fields.into_pyarray(py),
         output.strict_fallback_count,
         output.level_count,
         output.max_ready_width,
@@ -301,33 +317,38 @@ pub(crate) fn mps_simulate_py<'py>(
     ))
 }
 
-/// Run one Gauss–Seidel cleanup pass and return the field with its diagnostics.
+/// Run one Gauss–Seidel cleanup pass in place and return its diagnostics.
 ///
-/// The NumPy inputs are read in place, so no other thread may modify them
-/// until the call returns. The result is a new array.
+/// `grid["fields"]` is the complete field, refreshed in place, with the
+/// same requirements as for [`mps_simulate_py`].
 #[pyfunction(name = "mps_cleanup_pass")]
-pub(crate) fn mps_cleanup_pass_py<'py>(
-    py: Python<'py>,
-    training: PyTraining<'py>,
-    grid: PyGrid<'py>,
-    path: PyPath<'py>,
-    offsets: PyReadonlyArray2<'py, i64>,
-    variables: PyVariables<'py>,
+pub(crate) fn mps_cleanup_pass_py(
+    training: PyTraining<'_>,
+    grid: PyGrid<'_>,
+    path: PyPath<'_>,
+    offsets: PyReadonlyArray2<'_, i64>,
+    variables: PyVariables<'_>,
     search: PySearch,
-) -> PyResult<MpsCleanupPyOutput<'py>> {
-    let configs = variable_configs(variables.configs)?;
+) -> PyResult<MpsCleanupPyOutput> {
+    let PyGrid {
+        shape,
+        fields,
+        conditioned,
+        active_mask,
+    } = grid;
+    let mut fields = writable(&fields)?;
+    let converted = Converted::new(&training, &shape, variables.configs, search)?;
     let inputs = pass_inputs(
+        &converted,
         &training,
-        &grid,
+        &conditioned,
+        active_mask.as_ref(),
         &path,
         &offsets,
-        &configs,
         &variables.penalty,
-        &search,
     );
-    let output = cleanup_pass_engine(&inputs)?;
+    let output = cleanup_pass_engine(&inputs, fields.as_array_mut())?;
     Ok((
-        output.fields.into_pyarray(py),
         output.strict_fallback_count,
         output.collapsed_lag_count,
         output.used_threads,
