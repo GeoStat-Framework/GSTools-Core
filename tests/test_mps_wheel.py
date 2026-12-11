@@ -1,7 +1,9 @@
 """Smoke test for the Direct Sampling functions of an installed wheel."""
 
+import os
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -58,35 +60,42 @@ def engine_inputs(fields, mask=None):
 
 
 def test_api_version():
-    assert core.mps_api_version() == 8
+    assert core.mps_api_version() == 1
 
 
-def test_simulate_and_cleanup():
-    field, *diagnostics = core.mps_simulate(**engine_inputs(np.full((1, 3), np.nan)))
+def test_simulate_and_cleanup_update_fields_in_place():
+    field = np.full((1, 3), np.nan)
+    diagnostics = core.mps_simulate(**engine_inputs(field))
     np.testing.assert_array_equal(field, [[0.0, 1.0, 0.0]])
-    assert diagnostics == [0, 3, 1, 1, 0]
+    assert diagnostics == (0, 3, 1, 1, 0)
 
-    cleaned, *diagnostics = core.mps_cleanup_pass(**engine_inputs(field))
-    np.testing.assert_array_equal(cleaned, field)
-    assert diagnostics == [0, 0, 1]
+    simulated = field.copy()
+    diagnostics = core.mps_cleanup_pass(**engine_inputs(field))
+    np.testing.assert_array_equal(field, simulated)
+    assert diagnostics == (0, 0, 1)
 
 
 def test_inactive_cells_stay_missing():
     mask = np.array([1, 0, 1], dtype=np.uint8)
-    field = core.mps_simulate(**engine_inputs(np.full((1, 3), np.nan), mask))[0]
+    field = np.full((1, 3), np.nan)
+    core.mps_simulate(**engine_inputs(field, mask))
     assert np.isnan(field[0, 1]) and not np.isnan(field[0, [0, 2]]).any()
 
 
-def test_block_distance():
-    event = dict(
-        values=np.array([1.0, 0.0]),
-        lags=np.array([0, 1], dtype=np.int64),
-        weights=np.array([0.5, 0.5]),
-    )
-    ti = np.array([1.0, 0.0, 0.0])
-    bases = np.array([0, 1], dtype=np.int64)
-    distance = core.mps_dist_block(event, ti, bases, {"kind": "categorical"})
-    np.testing.assert_array_equal(distance, [0.0, 0.5])
+def test_invalid_input_leaves_fields_unchanged():
+    field = np.full((1, 3), np.nan)
+    inputs = engine_inputs(field)
+    inputs["path"]["u_start"] = np.full(3, 1.5)
+    with pytest.raises(ValueError, match="uniforms"):
+        core.mps_simulate(**inputs)
+    assert np.isnan(field).all()
+
+
+def test_read_only_fields_are_rejected():
+    field = np.full((1, 3), np.nan)
+    field.flags.writeable = False
+    with pytest.raises(ValueError):
+        core.mps_simulate(**engine_inputs(field))
 
 
 def test_invalid_input_raises_instead_of_aborting():
@@ -94,19 +103,38 @@ def test_invalid_input_raises_instead_of_aborting():
     # call runs in a child process.
     code = (
         "import numpy as np, gstools_core as core\n"
+        "from test_mps_wheel import engine_inputs\n"
+        "inputs = engine_inputs(np.full((1, 3), np.nan))\n"
+        "inputs['path']['coords'][0, 0] = 5\n"
         "try:\n"
-        "    core.mps_dist_block(dict(values=np.ones(1), lags=np.array([5], dtype=np.int64),\n"
-        "        weights=np.ones(1)), np.ones(3), np.array([0], dtype=np.int64), {'kind': 'categorical'})\n"
+        "    core.mps_simulate(**inputs)\n"
         "except ValueError:\n"
         "    raise SystemExit(0)\n"
         "raise SystemExit(1)\n"
     )
-    result = subprocess.run([sys.executable, "-c", code], timeout=60)
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).parent))
+    result = subprocess.run([sys.executable, "-c", code], timeout=60, env=env)
     assert result.returncode == 0
 
 
-@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("threads", [None, 0, 1, 2])
 def test_simulation_is_thread_independent(threads):
-    inputs = engine_inputs(np.full((1, 3), np.nan))
+    field = np.full((1, 3), np.nan)
+    inputs = engine_inputs(field)
     inputs["search"]["num_threads"] = threads
-    np.testing.assert_array_equal(core.mps_simulate(**inputs)[0], [[0.0, 1.0, 0.0]])
+    core.mps_simulate(**inputs)
+    np.testing.assert_array_equal(field, [[0.0, 1.0, 0.0]])
+
+
+def test_default_threads_use_the_rayon_pool():
+    # The global Rayon pool is sized once per process, so use a child.
+    code = (
+        "import numpy as np, gstools_core as core\n"
+        "from test_mps_wheel import engine_inputs\n"
+        "size = 600\n"
+        "inputs = engine_inputs(np.full((1, size), np.nan))\n"
+        "inputs['search']['num_threads'] = None\n"
+        "assert core.mps_simulate(**inputs)[3] == 2\n"
+    )
+    env = dict(os.environ, RAYON_NUM_THREADS="2", PYTHONPATH=str(Path(__file__).parent))
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=120, env=env)

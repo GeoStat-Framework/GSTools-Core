@@ -14,5 +14,7 @@ pub use distance::{dist_block, BlockInputs};
 pub(crate) use distance::{EventView, TiRow};
 pub use error::MpsError;
 pub use scan::Metric;
-pub(crate) use scan::{penalty_slice, scan_prepared, PreparedEvent, ScanOrder, ScanWindow};
+pub(crate) use scan::{
+    penalty_slice, scan_prepared, PreparedEvent, ScanOrder, ScanScratch, ScanWindow,
+};
 pub(crate) use validation::{validate_penalty, validate_weights};

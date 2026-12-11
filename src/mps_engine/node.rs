@@ -1,15 +1,16 @@
 use super::input::{Domain, Grid, PathInputs, PreparedPass, SearchParams};
-use super::schedule::CachedNode;
+use super::schedule::{select_neighbors, simulation_dependency, Dependency};
 use super::PassMode;
 use crate::mps::{
-    scan_prepared, EventView, Metric, MpsError, PreparedEvent, ScanOrder, ScanWindow, TiRow,
+    scan_prepared, EventView, Metric, MpsError, PreparedEvent, ScanOrder, ScanScratch, ScanWindow,
+    TiRow,
 };
-use ndarray::{Array1, ArrayView1, ArrayView2};
+use ndarray::{ArrayView1, ArrayView2};
 use std::cmp::Reverse;
-use std::collections::HashSet;
 
 /// One variable's data event. `lags` holds `dim` SG (or transformed TI)
 /// components per position, in the same order as the other fields.
+#[derive(Default)]
 struct Event {
     dim: usize,
     values: Vec<f64>,
@@ -19,6 +20,7 @@ struct Event {
 }
 
 impl Event {
+    #[cfg(test)]
     fn with_capacity(dim: usize, capacity: usize) -> Self {
         Self {
             dim,
@@ -27,6 +29,15 @@ impl Event {
             lags: Vec::with_capacity(capacity * dim),
             lag_norms: Vec::with_capacity(capacity),
         }
+    }
+
+    /// Empty the event for reuse, keeping its allocations.
+    fn reset(&mut self, dim: usize) {
+        self.dim = dim;
+        self.values.clear();
+        self.conditioned.clear();
+        self.lags.clear();
+        self.lag_norms.clear();
     }
 
     fn len(&self) -> usize {
@@ -74,6 +85,39 @@ impl Event {
     }
 }
 
+/// Buffers for transforming and reducing one event.
+#[derive(Default)]
+struct TransformScratch {
+    transformed: Vec<i64>,
+    order: Vec<usize>,
+    keep: Vec<bool>,
+    nonzero: Vec<usize>,
+    excess: Vec<i64>,
+}
+
+/// Per-variable scoring support built from a finished event.
+#[derive(Default)]
+struct Support {
+    lags: Vec<i64>,
+    weights: Vec<f64>,
+}
+
+/// Buffers reused across the nodes evaluated by one worker. Every buffer is
+/// cleared before use, so results never depend on an earlier node.
+#[derive(Default)]
+pub(super) struct NodeScratch {
+    targets: Vec<usize>,
+    events: Vec<Event>,
+    support: Vec<Support>,
+    transform: TransformScratch,
+    min_lag: Vec<i64>,
+    max_lag: Vec<i64>,
+    win_lo: Vec<i64>,
+    win_hi: Vec<i64>,
+    win_shape: Vec<usize>,
+    scan: ScanScratch,
+}
+
 pub(super) struct NodeResult {
     pub(super) flat: usize,
     pub(super) values: Vec<(usize, f64)>,
@@ -81,15 +125,16 @@ pub(super) struct NodeResult {
     pub(super) collapsed_lag_count: usize,
 }
 
-type WindowBounds = Option<(Vec<i64>, Vec<i64>, usize)>;
-
+/// Normalized spatial and conditioning weights of one event, written to `weights`.
 fn compute_node_weights(
     lag_norms: &[f64],
     conditioned: &[bool],
     distance_power: f64,
     cond_weight: f64,
-) -> Vec<f64> {
-    let mut weights = vec![1.0_f64; lag_norms.len()];
+    weights: &mut Vec<f64>,
+) {
+    weights.clear();
+    weights.resize(lag_norms.len(), 1.0);
     if distance_power != 0.0 {
         for (weight, &norm) in weights.iter_mut().zip(lag_norms.iter()) {
             if norm != 0.0 {
@@ -105,10 +150,10 @@ fn compute_node_weights(
     let total: f64 = weights.iter().sum();
     if total.is_finite() && total > 0.0 {
         // Direct normalization preserves the ordinary-case arithmetic order.
-        for weight in &mut weights {
+        for weight in weights.iter_mut() {
             *weight /= total;
         }
-        return weights;
+        return;
     }
 
     // Degenerate direct sum: raw weights overflowed to +inf (large
@@ -120,7 +165,7 @@ fn compute_node_weights(
     let structural_zero = |index: usize| cond_weight == 0.0 && conditioned[index];
     if (0..count).all(structural_zero) {
         weights.fill(0.0);
-        return weights;
+        return;
     }
     // log weight_i = -power * (log r_i - min log r) + log(cond_weight?), with
     // r_i = 1 for a zero-lag baseline; then subtract the max before exp.
@@ -164,32 +209,36 @@ fn compute_node_weights(
         *weight = if value.is_finite() { value.exp() } else { 0.0 };
     }
     let total: f64 = weights.iter().sum();
-    for weight in &mut weights {
+    for weight in weights.iter_mut() {
         *weight /= total;
     }
-    weights
 }
 
-/// TI search window of the longest event prefix that fits the TI.
+/// Length of the longest event prefix that fits the TI, with its per-axis
+/// lag range in `min_lag` and `max_lag`. Validated TI extents fit `i64`.
 ///
-/// Returns the window corners and prefix length, or `None` when a nonempty
-/// event has no fitting nonempty prefix. The flag reports a strict window
-/// that had to drop lags. Adding a lag only widens the per-axis lag range,
-/// so the valid prefix ends just before the first lag that does not fit.
-fn window_bounds(
+/// Returns `None` when a nonempty event has no fitting nonempty prefix. The
+/// flag reports a strict window that had to drop lags. Adding a lag only
+/// widens the per-axis lag range, so the valid prefix ends just before the
+/// first lag that does not fit.
+fn window_prefix(
     event: &Event,
-    ti_shape: ArrayView1<'_, i64>,
+    ti_shape: ArrayView1<'_, usize>,
     partial_boundary: bool,
-) -> (WindowBounds, bool) {
+    min_lag: &mut Vec<i64>,
+    max_lag: &mut Vec<i64>,
+) -> (Option<usize>, bool) {
     let dim = ti_shape.len();
     // The centre (zero lag) is always part of the window.
-    let mut min_lag = vec![0_i64; dim];
-    let mut max_lag = vec![0_i64; dim];
+    min_lag.clear();
+    min_lag.resize(dim, 0);
+    max_lag.clear();
+    max_lag.resize(dim, 0);
     let mut keep = 0;
     for lag in event.lag_rows() {
         let fits = (0..dim).all(|axis| {
             // Validation bounds the lags, so the spread cannot overflow.
-            max_lag[axis].max(lag[axis]) - min_lag[axis].min(lag[axis]) < ti_shape[axis]
+            max_lag[axis].max(lag[axis]) - min_lag[axis].min(lag[axis]) < ti_shape[axis] as i64
         });
         if !fits {
             break;
@@ -204,11 +253,7 @@ fn window_bounds(
     if keep == 0 && event.len() > 0 {
         return (None, strict_fallback);
     }
-    let lo = min_lag.iter().map(|&lag| -lag).collect();
-    let hi = (0..dim)
-        .map(|axis| ti_shape[axis] - 1 - max_lag[axis])
-        .collect();
-    (Some((lo, hi, keep)), strict_fallback)
+    (Some(keep), strict_fallback)
 }
 
 /// Map an event's SG lags into TI lags, drop collapsed duplicates and then
@@ -221,10 +266,18 @@ fn window_bounds(
 fn transform_and_reduce_event(
     event: &mut Event,
     matrix: ArrayView2<'_, f64>,
-    ti_shape: ArrayView1<'_, i64>,
+    ti_shape: ArrayView1<'_, usize>,
+    scratch: &mut TransformScratch,
 ) -> usize {
     let dim = event.dim;
-    let mut transformed = Vec::with_capacity(event.lags.len());
+    let TransformScratch {
+        transformed,
+        order,
+        keep,
+        nonzero,
+        excess,
+    } = scratch;
+    transformed.clear();
     for lag in event.lag_rows() {
         for output_axis in 0..dim {
             let value: f64 = (0..dim)
@@ -233,39 +286,50 @@ fn transform_and_reduce_event(
             transformed.push(value.round_ties_even() as i64);
         }
     }
-    let mut keep = vec![true; event.len()];
-    let mut seen = HashSet::with_capacity(event.len());
-    for (index, lag) in transformed.chunks_exact(dim.max(1)).enumerate() {
-        keep[index] = seen.insert(lag);
+    // Keep the first of equal lags: a stable sort groups equal lags in
+    // position order, and every later member of a group is dropped.
+    let width = dim.max(1);
+    let row = |index: usize| &transformed[index * width..(index + 1) * width];
+    order.clear();
+    order.extend(0..event.len());
+    order.sort_by(|&a, &b| row(a).cmp(row(b)));
+    keep.clear();
+    keep.resize(event.len(), true);
+    for pair in order.windows(2) {
+        if row(pair[0]) == row(pair[1]) {
+            keep[pair[1]] = false;
+        }
     }
     let collapsed = keep.iter().filter(|&&kept| !kept).count();
-    event.lags = transformed;
-    event.retain(&keep);
+    std::mem::swap(&mut event.lags, transformed);
+    event.retain(keep);
 
-    let nonzero: Vec<usize> = event
-        .lag_rows()
-        .enumerate()
-        .filter_map(|(index, lag)| lag.iter().any(|&component| component != 0).then_some(index))
-        .collect();
-    let mut alive = vec![true; event.len()];
+    nonzero.clear();
+    nonzero.extend(
+        event.lag_rows().enumerate().filter_map(|(index, lag)| {
+            lag.iter().any(|&component| component != 0).then_some(index)
+        }),
+    );
+    let alive = keep;
+    alive.clear();
+    alive.resize(event.len(), true);
     let lag = |index: usize, axis: usize| event.lags[index * dim + axis];
     loop {
         let survivors = || nonzero.iter().copied().filter(|&index| alive[index]);
-        let excess: Vec<i64> = (0..dim)
-            .map(|axis| {
-                let min_lag = survivors()
-                    .map(|index| lag(index, axis))
-                    .min()
-                    .unwrap_or(0)
-                    .min(0);
-                let max_lag = survivors()
-                    .map(|index| lag(index, axis))
-                    .max()
-                    .unwrap_or(0)
-                    .max(0);
-                max_lag - min_lag - (ti_shape[axis] - 1)
-            })
-            .collect();
+        excess.clear();
+        excess.extend((0..dim).map(|axis| {
+            let min_lag = survivors()
+                .map(|index| lag(index, axis))
+                .min()
+                .unwrap_or(0)
+                .min(0);
+            let max_lag = survivors()
+                .map(|index| lag(index, axis))
+                .max()
+                .unwrap_or(0)
+                .max(0);
+            max_lag - min_lag - (ti_shape[axis] as i64 - 1)
+        }));
         if excess.iter().all(|&amount| amount <= 0) {
             break;
         }
@@ -280,7 +344,7 @@ fn transform_and_reduce_event(
         };
         alive[drop] = false;
     }
-    event.retain(&alive);
+    event.retain(alive);
     collapsed
 }
 
@@ -302,11 +366,11 @@ fn fallback_flat(node: usize, u_fallback: ArrayView2<'_, f64>, domain: &Domain<'
 
 pub(super) fn simulate_node(
     node: usize,
-    cached: &CachedNode,
     fields: ArrayView2<'_, f64>,
     inputs: &PreparedPass<'_>,
     domain: &Domain<'_>,
     mode: PassMode,
+    scratch: &mut NodeScratch,
 ) -> Result<NodeResult, MpsError> {
     let Grid {
         shape: sim_shape,
@@ -326,6 +390,18 @@ pub(super) fn simulate_node(
         partial_boundary,
         ..
     } = inputs.search;
+    let NodeScratch {
+        targets,
+        events,
+        support,
+        transform,
+        min_lag,
+        max_lag,
+        win_lo,
+        win_hi,
+        win_shape,
+        scan,
+    } = scratch;
     let ti = domain.ti;
     let ti_shape = domain.shape;
     let d_max = domain.d_max;
@@ -343,7 +419,9 @@ pub(super) fn simulate_node(
             fields[(variable, node_flat)].is_nan()
         }
     };
-    let targets: Vec<usize> = (0..fields.nrows()).filter(|&v| is_target(v)).collect();
+    targets.clear();
+    targets.extend((0..fields.nrows()).filter(|&v| is_target(v)));
+    let targets = &*targets;
 
     let fallback = |strict_fallback_count, collapsed_lag_count| {
         let source = fallback_flat(node, u_fallback, domain);
@@ -359,22 +437,19 @@ pub(super) fn simulate_node(
     };
 
     let dim = sim_shape.len();
-    let mut events = Vec::with_capacity(fields.nrows());
+    events.resize_with(variables.len(), Event::default);
     let mut collapsed_lag_count = 0_usize;
-    for (variable, config) in variables.iter().enumerate() {
+    for ((variable, config), event) in variables.iter().enumerate().zip(events.iter_mut()) {
+        event.reset(dim);
         // Zero-weight variables are excluded before search geometry.
         // An empty event places no constraint on the TI-window
         // intersection and is never scored, so an ignored variable cannot
         // discard a valid positive-weight match. Its centre is still pasted
         // from the chosen anchor (targets are independent of weight).
         if config.weight == 0.0 {
-            events.push(Event::with_capacity(dim, 0));
             continue;
         }
-        let collocated = !is_target(variable);
-        let capacity = cached.by_variable[variable].len() + usize::from(collocated);
-        let mut event = Event::with_capacity(dim, capacity);
-        if collocated {
+        if !is_target(variable) {
             event.push(
                 fields[(variable, node_flat)],
                 conditioned[(variable, node_flat)] != 0,
@@ -382,48 +457,58 @@ pub(super) fn simulate_node(
                 0.0,
             );
         }
-        for neighbor in &cached.by_variable[variable] {
+        // The level builders made the same selection, so every cell read here
+        // is hard data or was committed in an earlier level.
+        select_neighbors(inputs, node, variable, |offset_index, flat| {
+            if !cleanup
+                && matches!(
+                    simulation_dependency(inputs, node, variable, flat),
+                    Dependency::Unavailable
+                )
+            {
+                return false;
+            }
             event.push(
-                fields[(variable, neighbor.flat)],
-                conditioned[(variable, neighbor.flat)] != 0,
-                inputs
-                    .offsets
-                    .rows
-                    .row(neighbor.offset_index)
-                    .iter()
-                    .copied(),
-                inputs.offsets.norm(neighbor.offset_index),
+                fields[(variable, flat)],
+                conditioned[(variable, flat)] != 0,
+                inputs.offsets.rows.row(offset_index).iter().copied(),
+                inputs.offsets.norm(offset_index),
             );
-        }
+            true
+        });
         if let Some(lag_matrices) = inputs.path.lag_matrices {
             collapsed_lag_count += transform_and_reduce_event(
-                &mut event,
+                event,
                 lag_matrices.slice(ndarray::s![node, .., ..]),
                 ti_shape,
+                transform,
             );
         }
-        events.push(event);
     }
+    let events = &mut events[..variables.len()];
 
     if events.iter().all(|event| event.len() == 0) {
         return fallback(0, collapsed_lag_count);
     }
 
-    let mut win_lo = vec![0_i64; ti_shape.len()];
-    let mut win_hi: Vec<i64> = ti_shape.iter().map(|&size| size - 1).collect();
+    win_lo.clear();
+    win_lo.resize(ti_shape.len(), 0);
+    win_hi.clear();
+    win_hi.extend(ti_shape.iter().map(|&size| size as i64 - 1));
     let mut strict_fallback_count = 0_usize;
-    for event in &mut events {
-        let (bounds, strict_fallback) = window_bounds(event, ti_shape, partial_boundary);
+    for event in events.iter_mut() {
+        let (keep, strict_fallback) =
+            window_prefix(event, ti_shape, partial_boundary, min_lag, max_lag);
         if strict_fallback {
             strict_fallback_count += 1;
         }
-        let Some((lo, hi, keep)) = bounds else {
+        let Some(keep) = keep else {
             return fallback(strict_fallback_count, collapsed_lag_count);
         };
         event.truncate(keep);
         for axis in 0..ti_shape.len() {
-            win_lo[axis] = win_lo[axis].max(lo[axis]);
-            win_hi[axis] = win_hi[axis].min(hi[axis]);
+            win_lo[axis] = win_lo[axis].max(-min_lag[axis]);
+            win_hi[axis] = win_hi[axis].min(ti_shape[axis] as i64 - 1 - max_lag[axis]);
         }
     }
     if win_lo.iter().zip(win_hi.iter()).any(|(&lo, &hi)| lo > hi) {
@@ -432,57 +517,58 @@ pub(super) fn simulate_node(
 
     // Build scoring support only after transforms, duplicate reduction and
     // window truncation. Prepared events borrow these stable buffers.
-    let support: Vec<_> = events
+    support.resize_with(variables.len(), Support::default);
+    for ((event, config), support) in events.iter().zip(variables).zip(support.iter_mut()) {
+        support.lags.clear();
+        support.weights.clear();
+        if event.len() == 0 {
+            continue;
+        }
+        support.lags.extend(event.lag_rows().map(|lag| {
+            lag.iter()
+                .zip(ti_strides.iter())
+                .map(|(&component, &stride)| component * stride)
+                .sum::<i64>()
+        }));
+        compute_node_weights(
+            &event.lag_norms,
+            &event.conditioned,
+            config.distance_power,
+            config.cond_weight,
+            &mut support.weights,
+        );
+    }
+    let prepared: Vec<_> = events
         .iter()
+        .zip(support.iter())
         .enumerate()
-        .filter(|(_, event)| event.len() > 0)
-        .map(|(variable, event)| {
-            let lags: Vec<_> = event
-                .lag_rows()
-                .map(|lag| {
-                    lag.iter()
-                        .zip(ti_strides.iter())
-                        .map(|(&component, &stride)| component * stride)
-                        .sum::<i64>()
-                })
-                .collect();
-            let weights = compute_node_weights(
-                &event.lag_norms,
-                &event.conditioned,
-                variables[variable].distance_power,
-                variables[variable].cond_weight,
-            );
-            (variable, lags, weights)
-        })
-        .collect();
-    let prepared: Vec<_> = support
-        .iter()
-        .map(|(variable, lags, weights)| {
-            let config = &variables[*variable];
+        .filter(|(_, (event, _))| event.len() > 0)
+        .map(|(variable, (event, support))| {
+            let config = &variables[variable];
             PreparedEvent {
-                ti: TiRow::new(ti.row(*variable)),
+                ti: TiRow::new(ti.row(variable)),
                 event: EventView {
-                    values: ArrayView1::from(events[*variable].values.as_slice()),
-                    lags: ArrayView1::from(lags.as_slice()),
-                    weights: ArrayView1::from(weights.as_slice()),
+                    values: ArrayView1::from(event.values.as_slice()),
+                    lags: ArrayView1::from(support.lags.as_slice()),
+                    weights: ArrayView1::from(support.weights.as_slice()),
                 },
                 variable_weight: config.weight,
                 metric: config.metric,
-                masked: domain.has_nan[*variable],
-                range: d_max[*variable],
+                masked: domain.has_nan[variable],
+                range: d_max[variable],
             }
         })
         .collect();
-    // Keep ndarray's contiguous reduction order. A scalar iterator sum can
-    // differ by an ULP and affect threshold acceptance.
-    let active_weight_total =
-        Array1::from_iter(prepared.iter().map(|event| event.variable_weight)).sum();
+    let active_weight_total: f64 = prepared.iter().map(|event| event.variable_weight).sum();
 
-    let win_shape: Vec<i64> = win_lo
-        .iter()
-        .zip(win_hi.iter())
-        .map(|(&lo, &hi)| hi - lo + 1)
-        .collect();
+    win_shape.clear();
+    win_shape.extend(
+        win_lo
+            .iter()
+            .zip(win_hi.iter())
+            // An empty window was rejected above, so the extent is positive.
+            .map(|(&lo, &hi)| (hi - lo + 1) as usize),
+    );
     let window = ScanWindow::new(
         ArrayView1::from(win_lo.as_slice()),
         ArrayView1::from(win_shape.as_slice()),
@@ -511,6 +597,7 @@ pub(super) fn simulate_node(
         |base| {
             domain.joint_valid.is_none() || targets.iter().all(|&row| ti[(row, base)].is_finite())
         },
+        scan,
     );
     let Some(anchor) = anchor else {
         return fallback(strict_fallback_count, collapsed_lag_count);
@@ -574,7 +661,62 @@ mod tests {
     use crate::mps_engine::{
         simulate_engine, PassInputs, TrainingImages, VariableConfig, Variables,
     };
-    use ndarray::{array, Array2};
+    use ndarray::{array, Array1, Array2};
+
+    type WindowBounds = Option<(Vec<i64>, Vec<i64>, usize)>;
+
+    /// Window corners and prefix length from [`window_prefix`].
+    fn window_bounds(
+        event: &Event,
+        ti_shape: ArrayView1<'_, i64>,
+        partial_boundary: bool,
+    ) -> (WindowBounds, bool) {
+        let (mut min_lag, mut max_lag) = (vec![9; 5], vec![-9; 5]);
+        let extents = ti_shape.mapv(|extent| extent as usize);
+        let (keep, strict) = window_prefix(
+            event,
+            extents.view(),
+            partial_boundary,
+            &mut min_lag,
+            &mut max_lag,
+        );
+        let bounds = keep.map(|keep| {
+            let lo = min_lag.iter().map(|&lag| -lag).collect();
+            let hi = (0..ti_shape.len())
+                .map(|axis| ti_shape[axis] - 1 - max_lag[axis])
+                .collect();
+            (lo, hi, keep)
+        });
+        (bounds, strict)
+    }
+
+    fn weights(norms: &[f64], conditioned: &[bool], power: f64, cond: f64) -> Vec<f64> {
+        // Stale content must not leak into the result.
+        let mut out = vec![7.0; 3];
+        compute_node_weights(norms, conditioned, power, cond, &mut out);
+        out
+    }
+
+    /// Transform with a scratch already used by an unrelated event.
+    fn transform(
+        event: &mut Event,
+        matrix: ArrayView2<'_, f64>,
+        shape: ArrayView1<'_, i64>,
+    ) -> usize {
+        let mut scratch = TransformScratch::default();
+        let mut other = Event::with_capacity(3, 4);
+        for k in 0..4 {
+            other.push(k as f64, false, [k, -k, 2 * k], 1.0);
+        }
+        transform_and_reduce_event(
+            &mut other,
+            array![[0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].view(),
+            array![2_usize, 3, 4].view(),
+            &mut scratch,
+        );
+        let extents = shape.mapv(|extent| extent as usize);
+        transform_and_reduce_event(event, matrix, extents.view(), &mut scratch)
+    }
 
     fn event(lags: &[&[i64]]) -> Event {
         let dim = lags.first().map_or(1, |lag| lag.len());
@@ -702,7 +844,7 @@ mod tests {
         event.push(5.0, true, [0, 1], 1.0);
         event.push(9.0, false, [0, 2], 2.0);
         event.push(12.0, false, [10, 0], 10.0);
-        let collapsed = transform_and_reduce_event(
+        let collapsed = transform(
             &mut event,
             array![[1.0, 0.0], [0.0, 0.1]].view(),
             array![4_i64, 4_i64].view(),
@@ -775,11 +917,7 @@ mod tests {
                 Array2::from_shape_fn((dim, dim), |_| (lcg(&mut state) % 9 - 4) as f64 * 0.25);
             let refs: Vec<&[i64]> = lags.iter().map(Vec::as_slice).collect();
             let mut got = event(&refs);
-            let collapsed = transform_and_reduce_event(
-                &mut got,
-                matrix.view(),
-                Array1::from(shape.clone()).view(),
-            );
+            let collapsed = transform(&mut got, matrix.view(), Array1::from(shape.clone()).view());
             let (keep, expected_collapsed) = oracle_transform(&lags, &matrix, &shape);
             assert_eq!(collapsed, expected_collapsed);
             let source = event(&refs);
@@ -820,65 +958,68 @@ mod tests {
     fn compute_node_weights_handles_overflow_and_underflow() {
         // F1: a large finite cond_weight overflows the raw sum; the two hard
         // nodes must still normalize to 0.5 each, not a uniform third.
-        let over = compute_node_weights(&[1.0, 1.0, 1.0], &[true, true, false], 0.0, 1e308);
+        let over = weights(&[1.0, 1.0, 1.0], &[true, true, false], 0.0, 1e308);
         assert!((over[0] - 0.5).abs() < 1e-9);
         assert!((over[1] - 0.5).abs() < 1e-9);
         assert!(over[2] > 0.0 && over[2] < 1e-300);
         // A large distance_power underflows the far node to 0; the near node
         // must keep weight 1, not collapse the whole event to zero.
-        let under = compute_node_weights(&[2.0, 3.0], &[false, false], 2048.0, 1.0);
+        let under = weights(&[2.0, 3.0], &[false, false], 2048.0, 1.0);
         assert_eq!(under, vec![1.0, 0.0]);
         // Ordinary inputs stay on the direct path and sum to one.
-        let ordinary = compute_node_weights(&[1.0, 2.0], &[false, false], 1.0, 1.0);
+        let ordinary = weights(&[1.0, 2.0], &[false, false], 1.0, 1.0);
         assert!((ordinary.iter().sum::<f64>() - 1.0).abs() < 1e-12);
         // Intentional all-conditioning zero-weight event stays all-zero.
-        let zeroed = compute_node_weights(&[0.0, 1.0], &[true, true], 0.0, 0.0);
+        let zeroed = weights(&[0.0, 1.0], &[true, true], 0.0, 0.0);
         assert_eq!(zeroed, vec![0.0, 0.0]);
     }
 
     #[test]
     fn variation_retrieval_applies_mean_shift() {
-        let output = simulate_engine(&PassInputs {
-            training: TrainingImages {
-                rows: array![[10.0, 11.0, 20.0, 21.0]].view(),
-                shape: array![4_i64].view(),
-                ranges: array![11.0].view(),
-                zones: None,
+        let mut fields = array![[5.0, f64::NAN]];
+        simulate_engine(
+            &PassInputs {
+                training: TrainingImages {
+                    rows: array![[10.0, 11.0, 20.0, 21.0]].view(),
+                    shape: array![4_usize].view(),
+                    ranges: array![11.0].view(),
+                    zones: None,
+                },
+                grid: Grid {
+                    conditioned: array![[1_u8, 0]].view(),
+                    shape: array![2_usize].view(),
+                    active_mask: None,
+                },
+                path: PathInputs {
+                    coords: array![[1_i64]].view(),
+                    lag_matrices: None,
+                    u_start: array![0.0].view(),
+                    u_fallback: array![[0.0]].view(),
+                    domain: array![0_i64].view(),
+                },
+                offsets: array![[-1_i64], [1_i64]].view(),
+                variables: Variables {
+                    configs: &[VariableConfig {
+                        n_neighbors: 1,
+                        max_radius: None,
+                        weight: 1.0,
+                        metric: Metric::Variation { p: 2.0 },
+                        distance_power: 0.0,
+                        cond_weight: 1.0,
+                    }],
+                    penalty: Array1::<f64>::zeros(0).view(),
+                },
+                search: SearchParams {
+                    threshold: 1.0,
+                    scan_fraction: 1.0,
+                    random_scan: false,
+                    partial_boundary: false,
+                    num_threads: Some(1),
+                },
             },
-            grid: Grid {
-                fields: array![[5.0, f64::NAN]].view(),
-                conditioned: array![[1_u8, 0]].view(),
-                shape: array![2_i64].view(),
-                active_mask: None,
-            },
-            path: PathInputs {
-                coords: array![[1_i64]].view(),
-                lag_matrices: None,
-                u_start: array![0.0].view(),
-                u_fallback: array![[0.0]].view(),
-                domain: array![0_i64].view(),
-            },
-            offsets: array![[-1_i64], [1_i64]].view(),
-            variables: Variables {
-                configs: &[VariableConfig {
-                    n_neighbors: 1,
-                    max_radius: None,
-                    weight: 1.0,
-                    metric: Metric::Variation { p: 2.0 },
-                    distance_power: 0.0,
-                    cond_weight: 1.0,
-                }],
-                penalty: Array1::<f64>::zeros(0).view(),
-            },
-            search: SearchParams {
-                threshold: 1.0,
-                scan_fraction: 1.0,
-                random_scan: false,
-                partial_boundary: false,
-                num_threads: 1,
-            },
-        })
+            fields.view_mut(),
+        )
         .expect("valid variation fixture");
-        assert_eq!(output.fields[(0, 1)], 6.0);
+        assert_eq!(fields[(0, 1)], 6.0);
     }
 }

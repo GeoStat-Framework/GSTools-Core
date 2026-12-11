@@ -1,6 +1,7 @@
 use super::distance::{
     categorical_candidate_distance, categorical_penalty_candidate_distance,
-    continuous_candidate_distance, variation_candidate_distance, with_ti_row, EventView, TiRow,
+    continuous_candidate_distance, pruned_candidate_distance, variation_candidate_distance,
+    with_ti_row, Cutoff, EventView, TiRow,
 };
 use ndarray::ArrayView1;
 use std::borrow::Cow;
@@ -67,8 +68,8 @@ pub(crate) struct ScanOrder {
 /// Box of candidate centres in TI coordinates, enumerated in C order.
 pub(crate) struct ScanWindow<'a> {
     lo: ArrayView1<'a, i64>,
+    shape: ArrayView1<'a, usize>,
     ti_strides: ArrayView1<'a, i64>,
-    strides: Vec<usize>,
     size: usize,
 }
 
@@ -77,31 +78,23 @@ impl<'a> ScanWindow<'a> {
     /// The caller guarantees that every centre lies inside the TI.
     pub(crate) fn new(
         lo: ArrayView1<'a, i64>,
-        shape: ArrayView1<'_, i64>,
+        shape: ArrayView1<'a, usize>,
         ti_strides: ArrayView1<'a, i64>,
     ) -> Option<Self> {
         let dim = lo.len();
         if dim == 0 || shape.len() != dim || ti_strides.len() != dim {
             return None;
         }
-        let shape = shape
-            .iter()
-            .map(|&extent| usize::try_from(extent).ok())
-            .collect::<Option<Vec<usize>>>()?;
         let size = shape
             .iter()
             .try_fold(1_usize, |size, &extent| size.checked_mul(extent))?;
         if size == 0 {
             return None;
         }
-        let mut strides = vec![1; dim];
-        for axis in (0..dim - 1).rev() {
-            strides[axis] = strides[axis + 1] * shape[axis + 1];
-        }
         Some(Self {
             lo,
+            shape,
             ti_strides,
-            strides,
             size,
         })
     }
@@ -110,22 +103,17 @@ impl<'a> ScanWindow<'a> {
         self.size
     }
 
-    fn coordinates(&self, mut position: usize) -> impl Iterator<Item = i64> + '_ {
-        self.strides
-            .iter()
-            .zip(self.lo.iter())
-            .map(move |(&stride, &lo)| {
-                let local = position / stride;
-                position %= stride;
-                lo + local as i64
-            })
-    }
-
-    fn flat_base(&self, position: usize) -> i64 {
-        self.coordinates(position)
-            .zip(self.ti_strides.iter())
-            .map(|(coordinate, &stride)| coordinate * stride)
-            .sum()
+    /// Flat TI index of the centre at C-order `position` in the window.
+    fn flat_base(&self, mut position: usize) -> i64 {
+        let mut flat = 0_i64;
+        for axis in (0..self.shape.len()).rev() {
+            let extent = self.shape[axis];
+            // The window lies inside the TI, so coordinates fit `i64`.
+            let local = (position % extent) as i64;
+            position /= extent;
+            flat += (self.lo[axis] + local) * self.ti_strides[axis];
+        }
+        flat
     }
 }
 
@@ -168,7 +156,23 @@ fn bounded_u64(state: &mut u64, bound: u64) -> u64 {
     (product >> 64) as u64
 }
 
-/// `count` DISTINCT window positions in `[0, win_size)`, uniformly sampled
+/// Owned copy of the random scan order, for tests.
+#[cfg(test)]
+fn random_scan_positions(win_size: usize, scan_seed: u64, count: usize) -> Vec<usize> {
+    let mut scratch = ScanScratch::default();
+    fill_random_scan_positions(win_size, scan_seed, count, &mut scratch);
+    scratch.positions
+}
+
+/// Buffers of the random scan, reused across nodes. They are cleared before
+/// every scan, so the drawn order depends only on the seed and window size.
+#[derive(Default)]
+pub(crate) struct ScanScratch {
+    swapped: HashMap<usize, usize>,
+    positions: Vec<usize>,
+}
+
+/// Write `count` DISTINCT window positions in `[0, win_size)`, uniformly sampled
 /// WITHOUT replacement in a node-local order keyed on `scan_seed`.
 ///
 /// Partial Fisher–Yates over the virtual window `[0, win_size)`, with a sparse
@@ -177,33 +181,49 @@ fn bounded_u64(state: &mut u64, bound: u64) -> u64 {
 /// first draw is uniform over the whole window and each subsequent draw is
 /// uniform over the remaining positions, the generated *prefix* of any length
 /// is an unbiased sample without replacement; every position can appear first.
-/// Determinism is independent of thread scheduling.
-fn random_scan_positions(win_size: usize, scan_seed: u64, count: usize) -> Vec<usize> {
+/// Determinism is independent of thread scheduling. The positions are written
+/// to `scratch.positions`.
+fn fill_random_scan_positions(
+    win_size: usize,
+    scan_seed: u64,
+    count: usize,
+    scratch: &mut ScanScratch,
+) {
     let count = count.min(win_size);
     // Mix the node seed once so a zero seed is not a degenerate SplitMix start.
     let mut state = scan_seed ^ 0xD1B5_4A32_D192_ED03;
     // Sparse view of the virtual array a[k] = value currently at slot k; a slot
     // absent from the map still holds its identity value k.
-    let mut swapped: std::collections::HashMap<usize, usize> = HashMap::with_capacity(count);
+    let ScanScratch { swapped, positions } = scratch;
+    swapped.clear();
+    swapped.reserve(count);
+    positions.clear();
+    positions.reserve(count);
     let value_at = |swapped: &HashMap<usize, usize>, slot: usize| -> usize {
         swapped.get(&slot).copied().unwrap_or(slot)
     };
-    let mut out = Vec::with_capacity(count);
     for i in 0..count {
         // Draw slot j uniformly in [i, win_size); emit a[j], move a[i] into j.
         let j = i + bounded_u64(&mut state, (win_size - i) as u64) as usize;
-        let drawn = value_at(&swapped, j);
-        let displaced = value_at(&swapped, i);
-        out.push(drawn);
+        let drawn = value_at(swapped, j);
+        let displaced = value_at(swapped, i);
+        positions.push(drawn);
         // Only slot j is read again (future i' > i never revisit slots < i').
         swapped.insert(j, displaced);
     }
-    out
 }
 
-/// Unweighted distance of one variable's event at candidate centre `base`.
+/// Unweighted distance of one variable's event at candidate centre `base`,
+/// or `None` once `cutoff` rules the candidate out. Unmasked categorical,
+/// penalty, L1 and L2 events test the cutoff after every lag; the other
+/// metrics are scored in full and tested by the caller.
 #[inline(always)]
-fn variable_distance(event: &PreparedEvent<'_>, base: i64, penalty: &[f64]) -> f64 {
+fn variable_distance(
+    event: &PreparedEvent<'_>,
+    base: i64,
+    penalty: &[f64],
+    cutoff: &Cutoff,
+) -> Option<f64> {
     #[cfg(test)]
     tests::SCORED.with(|count| count.set(count.get() + 1));
     let PreparedEvent {
@@ -214,28 +234,35 @@ fn variable_distance(event: &PreparedEvent<'_>, base: i64, penalty: &[f64]) -> f
         range,
         ..
     } = *event;
-    with_ti_row!(
-        ti,
-        row,
-        match metric {
-            Metric::Categorical => categorical_candidate_distance(base, event, row, masked),
-            Metric::CategoricalPenalty { offset, ncat } => {
-                categorical_penalty_candidate_distance(
-                    base, event, row, penalty, offset, ncat, masked,
-                )
+    with_ti_row!(ti, row, {
+        if !masked {
+            if let Some(distance) =
+                pruned_candidate_distance(base, event, row, metric, range, penalty, cutoff)
+            {
+                #[cfg(test)]
+                if distance.is_none() {
+                    tests::PRUNED.with(|count| count.set(count.get() + 1));
+                }
+                return distance;
             }
+        }
+        Some(match metric {
+            Metric::Categorical => categorical_candidate_distance(base, event, row, masked),
+            Metric::CategoricalPenalty { offset, ncat } => categorical_penalty_candidate_distance(
+                base, event, row, penalty, offset, ncat, masked,
+            ),
             Metric::Lp { p } => continuous_candidate_distance(base, event, row, range, p, masked),
             Metric::Variation { p } => {
                 variation_candidate_distance(base, event, row, range, p, masked)
             }
-        }
-    )
+        })
+    })
 }
 
 /// Divide a combined distance by the active weight total when it lies in
 /// `(0, 1)`; otherwise return it unchanged.
 #[inline(always)]
-fn normalize(distance: f64, active_weight_total: f64) -> f64 {
+pub(super) fn normalize(distance: f64, active_weight_total: f64) -> f64 {
     if active_weight_total > 0.0 && active_weight_total < 1.0 {
         distance / active_weight_total
     } else {
@@ -256,6 +283,7 @@ pub(crate) fn scan_prepared(
     penalty: &[f64],
     active_weight_total: f64,
     center_is_eligible: impl Fn(usize) -> bool,
+    scratch: &mut ScanScratch,
 ) -> Option<ScanAnchor> {
     let win_size = window.size;
     let dsbc = order.threshold <= 0.0;
@@ -265,16 +293,16 @@ pub(crate) fn scan_prepared(
 
     // Random scan: effective-budget distinct positions, capped to the window,
     // in a node-local order keyed on this node's seed.
-    let random_positions = if order.random {
-        random_scan_positions(win_size, order.seed, max_scan)
+    if order.random {
+        fill_random_scan_positions(win_size, order.seed, max_scan, scratch);
     } else {
-        Vec::new()
-    };
+        scratch.positions.clear();
+    }
 
     let start = order.start % win_size;
     // Without a random prefix, traverse sequentially from `start` and wrap.
     let sequential_count = if order.random { 0 } else { max_scan };
-    let positions = random_positions.into_iter().chain(
+    let positions = scratch.positions.iter().copied().chain(
         (0..sequential_count).map(|scan_index| sequential_position(start, scan_index, win_size)),
     );
     for position in positions {
@@ -291,10 +319,21 @@ pub(crate) fn scan_prepared(
             None => (events, None),
         };
         let bound = best_distance.max(order.threshold);
+        let cutoff = |prior, event: &PreparedEvent<'_>| Cutoff {
+            prior,
+            weight: event.variable_weight,
+            total: active_weight_total,
+            bound,
+        };
         let mut distance = 0.0_f64;
         let mut rejected = false;
         for event in leading {
-            distance += event.variable_weight * variable_distance(event, base, penalty);
+            let Some(score) = variable_distance(event, base, penalty, &cutoff(distance, event))
+            else {
+                rejected = true;
+                break;
+            };
+            distance += event.variable_weight * score;
             let lower = normalize(distance, active_weight_total);
             if lower.is_finite() && lower >= bound {
                 rejected = true;
@@ -305,7 +344,11 @@ pub(crate) fn scan_prepared(
             continue;
         }
         if let Some(last) = last {
-            distance += last.variable_weight * variable_distance(last, base, penalty);
+            let Some(score) = variable_distance(last, base, penalty, &cutoff(distance, last))
+            else {
+                continue;
+            };
+            distance += last.variable_weight * score;
         }
         let distance = normalize(distance, active_weight_total);
 
@@ -333,6 +376,8 @@ mod tests {
     thread_local! {
         /// Variable distances evaluated on this thread.
         pub(super) static SCORED: Cell<usize> = const { Cell::new(0) };
+        /// Candidates rejected inside one variable's lag loop on this thread.
+        pub(super) static PRUNED: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Scanner without early rejection: score every eligible candidate fully.
@@ -357,7 +402,8 @@ mod tests {
             let base = window.flat_base(position);
             let mut distance = 0.0_f64;
             for event in events {
-                distance += event.variable_weight * variable_distance(event, base, penalty);
+                distance += event.variable_weight
+                    * variable_distance(event, base, penalty, &Cutoff::NONE).unwrap();
             }
             let distance = normalize(distance, total);
             if (order.threshold <= 0.0 && distance <= 0.0)
@@ -383,9 +429,10 @@ mod tests {
     fn early_rejection_selects_the_unpruned_anchor() {
         let mut state = 3_u64;
         let mut scored = (0_usize, 0_usize);
+        PRUNED.with(|count| count.set(0));
         for case in 0..3000 {
             let size = 24_usize;
-            let variables = 2 + (lcg(&mut state) % 3) as usize;
+            let variables = 1 + (lcg(&mut state) % 4) as usize;
             let extreme = case % 17 == 0;
             let ti = Array2::from_shape_fn((variables, size + 4), |(v, i)| {
                 let value = (lcg(&mut state) % 4) as f64;
@@ -399,6 +446,13 @@ mod tests {
             });
             let lags: Vec<Vec<i64>> = (0..variables)
                 .map(|_| (0..1 + lcg(&mut state) % 4).map(|k| k as i64).collect())
+                .map(|lags: Vec<i64>| {
+                    if case % 2 == 0 {
+                        (0..4).collect()
+                    } else {
+                        lags
+                    }
+                })
                 .collect();
             let values: Vec<Vec<f64>> = lags
                 .iter()
@@ -430,11 +484,12 @@ mod tests {
                         weights: ArrayView1::from(weights[v].as_slice()),
                     },
                     variable_weight: variable_weights[v],
-                    metric: match (v + case) % 5 {
+                    metric: match (v + case) % 6 {
                         0 => Metric::Categorical,
                         1 => Metric::Lp { p: 1.0 },
                         2 => Metric::Lp { p: 2.5 },
                         3 => Metric::Variation { p: 2.0 },
+                        4 => Metric::Lp { p: 2.0 },
                         _ => Metric::CategoricalPenalty { offset: 0, ncat: 4 },
                     },
                     masked: v == 1 && case % 5 == 0,
@@ -442,7 +497,7 @@ mod tests {
                 })
                 .collect();
             let total = ndarray::Array1::from_iter(events.iter().map(|e| e.variable_weight)).sum();
-            let (lo, shape, strides) = (array![0_i64], array![size as i64], array![1_i64]);
+            let (lo, shape, strides) = (array![0_i64], array![size], array![1_i64]);
             let window = ScanWindow::new(lo.view(), shape.view(), strides.view()).unwrap();
             // Thresholds include exact candidate distances and their neighbours.
             let threshold = match case % 6 {
@@ -463,15 +518,25 @@ mod tests {
             let expected = reference_scan(&window, &events, &order, &penalty, total);
             let full = SCORED.with(Cell::get);
             SCORED.with(|count| count.set(0));
-            let got = scan_prepared(&window, &events, &order, &penalty, total, |_| true)
-                .map(|anchor| anchor.flat);
+            let got = scan_prepared(
+                &window,
+                &events,
+                &order,
+                &penalty,
+                total,
+                |_| true,
+                &mut ScanScratch::default(),
+            )
+            .map(|anchor| anchor.flat);
             let pruned = SCORED.with(Cell::get);
             assert_eq!(got, expected, "case {case}");
             assert!(pruned <= full);
             scored = (scored.0 + full, scored.1 + pruned);
         }
-        // Early rejection must actually skip work on these multivariate scans.
+        // Early rejection must actually skip work on these scans, both
+        // between variables and inside one variable's lags.
         assert!(scored.1 < scored.0, "{scored:?}");
+        assert!(PRUNED.with(Cell::get) > 0);
     }
 
     #[test]
@@ -611,7 +676,7 @@ mod tests {
         order: (usize, usize, f64),
         targets: Option<&[usize]>,
     ) -> Option<usize> {
-        let (lo, shape, strides) = (array![0_i64], array![size], array![1_i64]);
+        let (lo, shape, strides) = (array![0_i64], array![size as usize], array![1_i64]);
         let window = ScanWindow::new(lo.view(), shape.view(), strides.view()).unwrap();
         let total = ndarray::Array1::from_iter(vars.iter().map(|var| var.weight)).sum();
         let events: Vec<_> = vars
@@ -638,9 +703,15 @@ mod tests {
             random: false,
             seed: 0,
         };
-        scan_prepared(&window, &events, &order, &[], total, |base| {
-            targets.is_none_or(|rows| rows.iter().all(|&row| ti[(row, base)].is_finite()))
-        })
+        scan_prepared(
+            &window,
+            &events,
+            &order,
+            &[],
+            total,
+            |base| targets.is_none_or(|rows| rows.iter().all(|&row| ti[(row, base)].is_finite())),
+            &mut ScanScratch::default(),
+        )
         .map(|anchor| anchor.flat)
     }
 

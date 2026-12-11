@@ -84,11 +84,11 @@ struct Case<'a> {
 
 struct Fixture {
     ti: Array2<f64>,
-    ti_shape: Array1<i64>,
+    ti_shape: Array1<usize>,
     initial: Array2<f64>,
     complete: Array2<f64>,
     hard: Array2<u8>,
-    shape: Array1<i64>,
+    shape: Array1<usize>,
     path: Array2<i64>,
     uniforms: Array1<f64>,
     fallback: Array2<f64>,
@@ -106,7 +106,7 @@ struct Fixture {
     condition_weight: Array1<f64>,
     zones: Array2<f64>,
     zone_offsets: Array1<i64>,
-    zone_shapes: Array2<i64>,
+    zone_shapes: Array2<usize>,
     zone_ranges: Array2<f64>,
     domains: Array1<i64>,
     mask: Array1<u8>,
@@ -136,11 +136,11 @@ impl Fixture {
             let stride = case.shape[axis + 1..].iter().product::<usize>();
             ((visit[node] / stride) % case.shape[axis]) as i64
         });
-        let shape = Array1::from_iter(case.shape.iter().map(|&n| n as i64));
+        let shape = Array1::from_iter(case.shape.iter().copied());
         let mask = Array1::from_shape_fn(size, |i| u8::from(i < case.nodes));
-        let ti_side: i64 = if dim == 2 { 24 } else { 12 };
+        let ti_side: usize = if dim == 2 { 24 } else { 12 };
         let ti_shape = Array1::from_elem(dim, ti_side);
-        let ti_size = ti_side.pow(dim as u32) as usize;
+        let ti_size = ti_side.pow(dim as u32);
         let categorical = matches!(case.workload, Workload::Categorical);
         let data = |v, i: usize| {
             if categorical || (zoned && v == 0) {
@@ -189,8 +189,8 @@ impl Fixture {
             Workload::Zoned => (array![3, 1, 2], array![1.0, 1.7, 2.0]),
         };
         let (zones, zone_offsets, zone_shapes, zone_ranges) = if zoned {
-            let side: i64 = 18;
-            let n = side.pow(dim as u32) as usize;
+            let side: usize = 18;
+            let n = side.pow(dim as u32);
             (
                 Array2::from_shape_fn((variables, n), |(v, i)| {
                     if (i + 11 * v) % 29 == 0 {
@@ -302,47 +302,53 @@ fn benchmark_configs(f: &Fixture) -> Vec<VariableConfig> {
 }
 
 macro_rules! pass {
-    ($function:ident, $f:ident, $fields:ident, $threads:ident, $configs:ident) => {
-        $function(&PassInputs {
-            training: TrainingImages {
-                rows: $f.ti.view(),
-                shape: $f.ti_shape.view(),
-                ranges: $f.ranges.view(),
-                zones: ($f.zone_offsets.len() > 1).then(|| ZoneInputs {
-                    rows: $f.zones.view(),
-                    offsets: $f.zone_offsets.view(),
-                    shapes: $f.zone_shapes.view(),
-                    ranges: $f.zone_ranges.view(),
-                }),
+    ($function:ident, $f:ident, $fields:ident, $threads:ident, $configs:ident) => {{
+        // The engine updates the fields in place; the copy stands in for the
+        // caller's state buffer and is part of the measured call.
+        let mut fields = black_box($f.$fields.clone());
+        let output = $function(
+            &PassInputs {
+                training: TrainingImages {
+                    rows: $f.ti.view(),
+                    shape: $f.ti_shape.view(),
+                    ranges: $f.ranges.view(),
+                    zones: ($f.zone_offsets.len() > 1).then(|| ZoneInputs {
+                        rows: $f.zones.view(),
+                        offsets: $f.zone_offsets.view(),
+                        shapes: $f.zone_shapes.view(),
+                        ranges: $f.zone_ranges.view(),
+                    }),
+                },
+                grid: Grid {
+                    shape: $f.shape.view(),
+                    conditioned: $f.hard.view(),
+                    active_mask: Some($f.mask.view()),
+                },
+                path: PathInputs {
+                    coords: $f.path.view(),
+                    u_start: $f.uniforms.view(),
+                    u_fallback: $f.fallback.view(),
+                    domain: $f.domains.view(),
+                    lag_matrices: None,
+                },
+                offsets: $f.offsets.view(),
+                variables: Variables {
+                    configs: &$configs,
+                    penalty: $f.penalties.view(),
+                },
+                search: SearchParams {
+                    threshold: 0.0,
+                    scan_fraction: $f.fraction,
+                    random_scan: true,
+                    partial_boundary: true,
+                    num_threads: Some($threads),
+                },
             },
-            grid: Grid {
-                shape: $f.shape.view(),
-                fields: black_box($f.$fields.view()),
-                conditioned: $f.hard.view(),
-                active_mask: Some($f.mask.view()),
-            },
-            path: PathInputs {
-                coords: $f.path.view(),
-                u_start: $f.uniforms.view(),
-                u_fallback: $f.fallback.view(),
-                domain: $f.domains.view(),
-                lag_matrices: None,
-            },
-            offsets: $f.offsets.view(),
-            variables: Variables {
-                configs: &$configs,
-                penalty: $f.penalties.view(),
-            },
-            search: SearchParams {
-                threshold: 0.0,
-                scan_fraction: $f.fraction,
-                random_scan: true,
-                partial_boundary: true,
-                num_threads: $threads,
-            },
-        })
-        .expect("valid production benchmark fixture")
-    };
+            fields.view_mut(),
+        )
+        .expect("valid production benchmark fixture");
+        (fields, output)
+    }};
 }
 
 fn engine_case(c: &mut Criterion, suite: &str, case: &Case<'_>, workers: &[usize]) {
@@ -374,7 +380,7 @@ fn engine_case(c: &mut Criterion, suite: &str, case: &Case<'_>, workers: &[usize
             let configs = configs.get_or_init(|| benchmark_configs(fixture));
             let simulate = || pass!(simulate_engine, fixture, initial, threads, configs);
             if !preflight {
-                let SimulationOutput { fields, strict_fallback_count, level_count, max_ready_width, used_threads, collapsed_lag_count } = simulate();
+                let (fields, SimulationOutput { strict_fallback_count, level_count, max_ready_width, used_threads, collapsed_lag_count }) = simulate();
                 fixture.check(&fields);
                 assert_eq!(used_threads, expected);
                 eprintln!("MPS_CASE\t{group_name}/{id}\t{threads}\t{used_threads}\t{}\t{level_count}\t{max_ready_width}\t{strict_fallback_count}\t{collapsed_lag_count}\t{:016x}", case.nodes, fixture.id);
@@ -390,8 +396,8 @@ fn engine_case(c: &mut Criterion, suite: &str, case: &Case<'_>, workers: &[usize
             let configs = configs.get_or_init(|| benchmark_configs(fixture));
             let cleanup = || pass!(cleanup_pass_engine, fixture, complete, threads, configs);
             if !preflight {
-                let output = cleanup();
-                fixture.check(&output.fields);
+                let (fields, output) = cleanup();
+                fixture.check(&fields);
                 assert_eq!(output.used_threads, expected);
                 // Cleanup does not report levels.
                 eprintln!(

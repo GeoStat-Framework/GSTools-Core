@@ -1,18 +1,18 @@
 use super::schedule::{OffsetTable, PositionMap};
 use super::{c_strides, PassMode};
 use crate::mps::{penalty_slice, Metric, MpsError};
-use ndarray::{s, Array1, ArrayView1, ArrayView2, ArrayView3, Axis};
+use ndarray::{s, ArrayView1, ArrayView2, ArrayView3, Axis};
 use std::borrow::Cow;
 
-fn checked_shape_size(shape: ArrayView1<'_, i64>) -> Result<usize, MpsError> {
-    if shape.is_empty() || shape.iter().any(|&s| s <= 0) {
+/// Number of cells of a grid. Every accepted shape has a cell count, and so
+/// every extent, that fits `i64`, which the signed lag arithmetic relies on.
+fn checked_shape_size(shape: ArrayView1<'_, usize>) -> Result<usize, MpsError> {
+    if shape.is_empty() || shape.iter().any(|&s| s == 0) {
         return Err("MPS dimensions must be nonempty and positive".into());
     }
-    shape.iter().try_fold(1_usize, |size, &s| {
-        usize::try_from(s)
-            .ok()
-            .and_then(|extent| size.checked_mul(extent))
-            .filter(|&n| n <= i64::MAX as usize)
+    shape.iter().try_fold(1_usize, |size, &extent| {
+        size.checked_mul(extent)
+            .filter(|&n| i64::try_from(n).is_ok())
             .ok_or_else(|| "MPS shape product overflow".into())
     })
 }
@@ -20,6 +20,7 @@ fn checked_shape_size(shape: ArrayView1<'_, i64>) -> Result<usize, MpsError> {
 /// Validate configuration and return the visit position of every scheduled cell.
 fn validate_engine_configuration(
     inputs: &PassInputs<'_>,
+    fields: ArrayView2<'_, f64>,
     mode: PassMode,
     path_flat: &[usize],
 ) -> Result<PositionMap, MpsError> {
@@ -33,7 +34,6 @@ fn validate_engine_configuration(
         grid:
             Grid {
                 shape: sim_shape,
-                fields,
                 conditioned,
                 active_mask,
             },
@@ -61,10 +61,7 @@ fn validate_engine_configuration(
     }) {
         return Err("MPS radii must be positive finite values or None (unlimited)".into());
     }
-    // Preserve ndarray's weight-validation reduction as well as the separate
-    // active-event reduction in the node scanner.
-    let weights = Array1::from_iter(configs.iter().map(|config| config.weight));
-    crate::mps::validate_weights(weights.view())?;
+    crate::mps::validate_weights(configs.iter().map(|config| config.weight))?;
     for (config, &range) in configs.iter().zip(ranges.iter()) {
         let exponent = match config.metric {
             Metric::Lp { p } | Metric::Variation { p } => p,
@@ -97,35 +94,46 @@ fn validate_engine_configuration(
             return Err("MPS path must not visit inactive cells".into());
         }
     }
-    for ((variable, flat), value) in fields.indexed_iter() {
+    // One pass over the cells. Each check keeps its first failure in
+    // (variable, cell) order, and the errors are reported in a fixed order.
+    let positions = PositionMap::new(path_flat, fields.ncols());
+    let mut field_error = None;
+    let mut hard_error = false;
+    let mut unscheduled = None;
+    for ((variable, flat), &value) in fields.indexed_iter() {
+        let hard = conditioned[(variable, flat)];
         let active = active_mask.is_none_or(|mask| mask[flat] != 0);
-        if !active && (!value.is_nan() || conditioned[(variable, flat)] != 0) {
-            return Err("MPS inactive fields must be NaN and cannot be conditioned".into());
-        }
-        if value.is_infinite() || (cleanup && active && !value.is_finite()) {
-            return Err("MPS initial fields contain invalid nonfinite values".into());
-        }
-    }
-    if conditioned
-        .iter()
-        .zip(fields.iter())
-        .any(|(&hard, &value)| hard > 1 || (hard != 0 && !value.is_finite()))
-    {
-        return Err("MPS hard mask must be boolean and hard values finite".into());
-    }
-    let positions = PositionMap::new(path_flat, fields.ncols())
-        .ok_or("MPS path must not contain duplicate nodes")?;
-    if !cleanup {
-        for (variable, row) in fields.rows().into_iter().enumerate() {
-            for (flat, value) in row.iter().enumerate() {
-                if value.is_nan()
-                    && active_mask.is_none_or(|mask| mask[flat] != 0)
-                    && positions.get(flat).is_none()
-                {
-                    return Err(format!("MPS undefined initial value for variable {variable} is absent from the path").into());
-                }
+        if field_error.is_none() {
+            if !active && (!value.is_nan() || hard != 0) {
+                field_error = Some("MPS inactive fields must be NaN and cannot be conditioned");
+            } else if value.is_infinite() || (cleanup && active && !value.is_finite()) {
+                field_error = Some("MPS initial fields contain invalid nonfinite values");
             }
         }
+        hard_error |= hard > 1 || (hard != 0 && !value.is_finite());
+        if !cleanup
+            && unscheduled.is_none()
+            && value.is_nan()
+            && active
+            && positions
+                .as_ref()
+                .is_some_and(|map| map.get(flat).is_none())
+        {
+            unscheduled = Some(variable);
+        }
+    }
+    if let Some(message) = field_error {
+        return Err(message.into());
+    }
+    if hard_error {
+        return Err("MPS hard mask must be boolean and hard values finite".into());
+    }
+    let positions = positions.ok_or("MPS path must not contain duplicate nodes")?;
+    if let Some(variable) = unscheduled {
+        return Err(format!(
+            "MPS undefined initial value for variable {variable} is absent from the path"
+        )
+        .into());
     }
     let max_shape = sim_shape.iter().copied().max().unwrap_or(1) as i128;
     let mut max_offsets = vec![0_f64; sim_shape.len()];
@@ -198,11 +206,8 @@ fn validate_path(inputs: &PassInputs<'_>, grid_strides: &[usize]) -> Result<Vec<
                 .zip(sim_shape.iter())
                 .zip(grid_strides)
                 .try_fold(0_usize, |flat, ((&coordinate, &extent), &stride)| {
-                    if coordinate >= extent {
-                        return None;
-                    }
-                    let term = usize::try_from(coordinate).ok()?.checked_mul(stride)?;
-                    flat.checked_add(term)
+                    let coordinate = usize::try_from(coordinate).ok().filter(|&c| c < extent)?;
+                    flat.checked_add(coordinate.checked_mul(stride)?)
                 })
                 .ok_or_else(out_of_bounds)
         })
@@ -222,7 +227,7 @@ pub(super) struct Domain<'a> {
     pub(super) strides: Vec<i64>,
     pub(super) size: usize,
     pub(super) ti: ArrayView2<'a, f64>,
-    pub(super) shape: ArrayView1<'a, i64>,
+    pub(super) shape: ArrayView1<'a, usize>,
     pub(super) d_max: ArrayView1<'a, f64>,
     /// Jointly defined cells in ascending flat order; `None` for a complete TI.
     pub(super) joint_valid: Option<Vec<usize>>,
@@ -307,8 +312,13 @@ fn build_domains<'a>(training: TrainingImages<'a>) -> Result<Vec<Domain<'a>>, Mp
             if joint_valid.as_ref().is_some_and(Vec::is_empty) {
                 return Err("training image has no jointly defined cell".into());
             }
+            let strides = c_strides(shape)
+                .into_iter()
+                .map(i64::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "MPS shape product overflow")?;
             Ok(Domain {
-                strides: c_strides(shape),
+                strides,
                 size,
                 ti,
                 shape,
@@ -328,7 +338,7 @@ pub struct ZoneInputs<'a> {
     /// Cumulative column offsets, starting at zero and covering all columns.
     pub offsets: ArrayView1<'a, i64>,
     /// One positive C-order grid shape per zone.
-    pub shapes: ArrayView2<'a, i64>,
+    pub shapes: ArrayView2<'a, usize>,
     /// One row of normalization ranges per zone.
     pub ranges: ArrayView2<'a, f64>,
 }
@@ -339,7 +349,7 @@ pub struct TrainingImages<'a> {
     /// Training image as one flattened C-order row per variable.
     pub rows: ArrayView2<'a, f64>,
     /// Positive training-grid dimensions.
-    pub shape: ArrayView1<'a, i64>,
+    pub shape: ArrayView1<'a, usize>,
     /// Per-variable normalization range in the primary domain.
     pub ranges: ArrayView1<'a, f64>,
     /// Additional packed training images, if supplied.
@@ -350,10 +360,8 @@ pub struct TrainingImages<'a> {
 #[derive(Clone, Copy)]
 pub struct Grid<'a> {
     /// Positive grid dimensions in coordinate order.
-    pub shape: ArrayView1<'a, i64>,
-    /// Initial or complete cleanup fields, flattened in C order by variable.
-    pub fields: ArrayView2<'a, f64>,
-    /// Hard-conditioning mask with the same shape as the fields.
+    pub shape: ArrayView1<'a, usize>,
+    /// Hard-conditioning mask, one C-order row per variable like the fields.
     pub conditioned: ArrayView2<'a, u8>,
     /// Optional flat active-cell mask, with bytes restricted to zero and one.
     pub active_mask: Option<ArrayView1<'a, u8>>,
@@ -394,11 +402,13 @@ pub struct SearchParams {
     pub random_scan: bool,
     /// Start with the partial window policy.
     pub partial_boundary: bool,
-    /// Requested number of workers, subject to the small-path cutoff.
-    pub num_threads: usize,
+    /// Requested number of workers, subject to the small-path cutoff. `None`
+    /// uses the size of the current Rayon pool, as the other Core functions do.
+    pub num_threads: Option<usize>,
 }
 
 /// One variable's scoring and neighbourhood settings.
+#[derive(Clone)]
 pub struct VariableConfig {
     /// Positive maximum number of neighbours.
     pub n_neighbors: usize,
@@ -448,7 +458,12 @@ pub struct PassInputs<'a> {
 }
 
 impl<'a> PassInputs<'a> {
-    pub(super) fn prepare(&self, mode: PassMode) -> Result<PreparedPass<'a>, MpsError> {
+    /// Validate the inputs together with the fields the pass will update.
+    pub(super) fn prepare(
+        &self,
+        fields: ArrayView2<'_, f64>,
+        mode: PassMode,
+    ) -> Result<PreparedPass<'a>, MpsError> {
         let TrainingImages {
             rows: ti,
             shape: ti_shape,
@@ -457,7 +472,6 @@ impl<'a> PassInputs<'a> {
         } = self.training;
         let Grid {
             shape: sim_shape,
-            fields,
             conditioned,
             ..
         } = self.grid;
@@ -492,13 +506,10 @@ impl<'a> PassInputs<'a> {
             }
             .into());
         }
-        let grid_strides = c_strides(sim_shape)
-            .into_iter()
-            .map(|stride| usize::try_from(stride).map_err(|_| "MPS shape product overflow"))
-            .collect::<Result<Vec<_>, _>>()?;
+        let grid_strides = c_strides(sim_shape);
         let path_flat = validate_path(self, &grid_strides)?;
         let domains = build_domains(self.training)?;
-        let positions = validate_engine_configuration(self, mode, &path_flat)?;
+        let positions = validate_engine_configuration(self, fields, mode, &path_flat)?;
         let n_zones = zones.map_or(0, |zones| zones.offsets.len().saturating_sub(1));
         let path_domain = domain
             .iter()

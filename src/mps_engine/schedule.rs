@@ -35,16 +35,6 @@ impl<'a> OffsetTable<'a> {
     }
 }
 
-pub(super) struct Neighbor {
-    pub(super) flat: usize,
-    pub(super) offset_index: usize,
-}
-
-/// Selected neighbours of one visit, per variable.
-pub(super) struct CachedNode {
-    pub(super) by_variable: Vec<Vec<Neighbor>>,
-}
-
 /// Visit position of each scheduled grid cell, compact when the path allows it.
 pub(super) enum PositionMap {
     Compact(Vec<u32>),
@@ -89,161 +79,171 @@ impl PositionMap {
 fn active_neighbor(
     coords: ArrayView1<'_, i64>,
     offset: ArrayView1<'_, i64>,
-    shape: ArrayView1<'_, i64>,
+    shape: ArrayView1<'_, usize>,
     strides: &[usize],
     mask: Option<ArrayView1<'_, u8>>,
 ) -> Option<usize> {
     let mut flat = 0_usize;
     for axis in 0..shape.len() {
         // Validation bounds offsets so that the sum cannot overflow.
-        let coordinate = coords[axis] + offset[axis];
+        let coordinate = usize::try_from(coords[axis] + offset[axis]).ok()?;
         if coordinate >= shape[axis] {
             return None;
         }
-        flat += usize::try_from(coordinate).ok()? * strides[axis];
+        flat += coordinate * strides[axis];
     }
     mask.is_none_or(|active| active[flat] != 0).then_some(flat)
 }
 
-/// Nearest eligible neighbours for each variable of one visit.
+/// Visit the nearest eligible neighbours of one variable at one visit.
 ///
-/// `eligible(variable, flat)` reports whether an active in-bounds cell can be
-/// used. Selection stops at the radius or at `n_neighbors`.
-fn select_neighbors(
+/// Offsets are tried in distance order. `accept(offset_index, flat)` is called
+/// for every active in-bounds cell and returns whether the cell is used.
+/// Selection stops at the radius or after `n_neighbors` accepted cells. The
+/// result depends only on the path, the masks and the conditioning, never on
+/// field values, so the level builders and the node kernel select the same
+/// neighbours.
+pub(super) fn select_neighbors(
     pass: &PreparedPass<'_>,
     node: usize,
-    mut eligible: impl FnMut(usize, usize) -> bool,
-) -> CachedNode {
+    variable: usize,
+    mut accept: impl FnMut(usize, usize) -> bool,
+) {
+    let config = &pass.variables[variable];
     let coords = pass.path.coords.row(node);
     let offsets = &pass.offsets;
-    let by_variable = pass
-        .variables
-        .iter()
+    let radius_sq = config.max_radius.map(|r| r * r);
+    let mut selected = 0_usize;
+    for (offset_index, (offset, distance)) in offsets
+        .rows
+        .rows()
+        .into_iter()
+        .zip(&offsets.distances)
         .enumerate()
-        .map(|(variable, config)| {
-            let radius_sq = config.max_radius.map(|r| r * r);
-            let mut selected = Vec::with_capacity(config.n_neighbors.min(offsets.rows.nrows()));
-            for (offset_index, (offset, distance)) in offsets
-                .rows
-                .rows()
-                .into_iter()
-                .zip(&offsets.distances)
-                .enumerate()
-            {
-                if radius_sq.is_some_and(|limit| distance.squared > limit) {
-                    break;
-                }
-                let Some(flat) = active_neighbor(
-                    coords,
-                    offset,
-                    pass.grid.shape,
-                    &pass.grid_strides,
-                    pass.grid.active_mask,
-                ) else {
-                    continue;
-                };
-                if eligible(variable, flat) {
-                    selected.push(Neighbor { flat, offset_index });
-                    if selected.len() == config.n_neighbors {
-                        break;
-                    }
-                }
+    {
+        if radius_sq.is_some_and(|limit| distance.squared > limit) {
+            break;
+        }
+        let Some(flat) = active_neighbor(
+            coords,
+            offset,
+            pass.grid.shape,
+            &pass.grid_strides,
+            pass.grid.active_mask,
+        ) else {
+            continue;
+        };
+        if accept(offset_index, flat) {
+            selected += 1;
+            if selected == config.n_neighbors {
+                break;
             }
-            selected
-        })
-        .collect();
-    CachedNode { by_variable }
+        }
+    }
 }
 
-/// Neighbour cache and dependency level of every visit in a simulation pass.
-///
-/// A neighbour is usable when it is hard data or was visited earlier. A visit
-/// is one level past the deepest earlier visit it reads.
-pub(super) fn build_neighbor_cache(pass: &PreparedPass<'_>) -> (Vec<CachedNode>, Vec<usize>) {
-    let conditioned = pass.grid.conditioned;
-    let visits = pass.path_flat.len();
-    let mut levels = vec![0_usize; visits];
-    let mut cache = Vec::with_capacity(visits);
-    for node in 0..visits {
+/// Dependency of a simulation visit on a neighbour cell.
+pub(super) enum Dependency {
+    /// The cell cannot be read: it is visited later and not hard data.
+    Unavailable,
+    /// The cell is hard data or informed outside the path.
+    Fixed,
+    /// The cell is written by the visit at this earlier position.
+    Visit(usize),
+}
+
+/// Whether simulation visit `node` may read `flat` for `variable`. A cell is
+/// usable when it is hard data for that variable or visited earlier.
+pub(super) fn simulation_dependency(
+    pass: &PreparedPass<'_>,
+    node: usize,
+    variable: usize,
+    flat: usize,
+) -> Dependency {
+    if pass.grid.conditioned[(variable, flat)] != 0 {
+        return Dependency::Fixed;
+    }
+    match pass.positions.get(flat) {
+        None => Dependency::Fixed,
+        Some(position) if position < node => Dependency::Visit(position),
+        Some(_) => Dependency::Unavailable,
+    }
+}
+
+/// Dependency level of every visit in a simulation pass: one level past the
+/// deepest earlier visit it reads.
+pub(super) fn simulation_levels(pass: &PreparedPass<'_>) -> Vec<usize> {
+    let mut levels = vec![0_usize; pass.path_flat.len()];
+    for node in 0..levels.len() {
         let mut level = 0_usize;
-        let cached = select_neighbors(pass, node, |variable, flat| {
-            let dependency = if conditioned[(variable, flat)] == 0 {
-                pass.positions.get(flat)
-            } else {
-                None
-            };
-            match dependency {
-                None => true,
-                Some(position) if position < node => {
+        for variable in 0..pass.variables.len() {
+            select_neighbors(pass, node, variable, |_, flat| match simulation_dependency(
+                pass, node, variable, flat,
+            ) {
+                Dependency::Unavailable => false,
+                Dependency::Fixed => true,
+                Dependency::Visit(position) => {
                     level = level.max(levels[position] + 1);
                     true
                 }
-                Some(_) => false,
-            }
-        });
+            });
+        }
         levels[node] = level;
-        cache.push(cached);
     }
-    (cache, levels)
-}
-
-/// Neighbour cache for a post-processing (cleanup) pass.
-///
-/// Unlike [`build_neighbor_cache`], every in-bounds cell within radius is an
-/// eligible neighbour: a cleanup pass runs over an already-complete field, so
-/// the neighbourhood is fully informed (Meerschman et al. 2013, Sect. 4) and
-/// is independent of visit order. Each node keeps the nearest
-/// `n_neighbors[variable]` offsets. A separate position-oriented dependency DAG
-/// preserves Gauss-Seidel read/write order during parallel execution.
-pub(super) fn build_cleanup_neighbor_cache(pass: &PreparedPass<'_>) -> Vec<CachedNode> {
-    (0..pass.path_flat.len())
-        .map(|node| select_neighbors(pass, node, |_, _| true))
-        .collect()
+    levels
 }
 
 /// Deterministic dependency level of every visit in a cleanup pass.
 ///
-/// Edges are oriented by *visit position*: for every eligible-node neighbour
-/// pair the lower position precedes the higher, so the visit order is itself a
-/// topological order (Meerschman et al. 2013, Sect. 4, realised as a DAG). An
-/// earlier-position neighbour is a read-after-write true dependency (the node
-/// reads its refreshed value); a later-position neighbour is a write-after-read
-/// anti-dependency (the node reads its stale value, so it must run before that
-/// neighbour overwrites). Because `n_neighbors` truncation makes the read
-/// relation asymmetric, a pair may be found from either endpoint — taking the
-/// union (any sighting creates the edge) yields the same levels regardless.
-///
-/// `level[node]` is one past the deepest lower-position neighbour. Nodes in one
-/// level are mutually non-adjacent (an edge forces distinct levels), so a
-/// read-the-snapshot/commit-after-level scheduler reproduces serial
-/// Gauss-Seidel at any thread count.
-pub(super) fn build_cleanup_levels(cache: &[CachedNode], positions: &PositionMap) -> Vec<usize> {
-    let n = cache.len();
-    // Lower-position neighbours per node (duplicates are harmless for the max).
-    let mut lower_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, cached) in cache.iter().enumerate() {
-        for by_var in &cached.by_variable {
-            for neighbor in by_var {
-                let Some(other) = positions.get(neighbor.flat) else {
-                    continue;
-                };
-                if other == i {
-                    continue;
+/// A cleanup pass runs over a complete field, so every active in-bounds cell
+/// is an eligible neighbour (Meerschman et al. 2013, Sect. 4). A visit reads
+/// the refreshed values of earlier visits and the stale values of later ones,
+/// so every pair of visits where one reads the other is ordered by visit
+/// position. `n_neighbors` truncation makes reading asymmetric, so a pair can
+/// be found from either endpoint. Nodes in one level are never such a pair,
+/// so a read-the-snapshot/commit-after-level scheduler reproduces serial
+/// Gauss–Seidel at any thread count.
+pub(super) fn cleanup_levels(pass: &PreparedPass<'_>) -> Vec<usize> {
+    levels_in_path_order(pass.path_flat.len(), |node, read| {
+        for variable in 0..pass.variables.len() {
+            select_neighbors(pass, node, variable, |_, flat| {
+                if let Some(position) = pass.positions.get(flat) {
+                    read.push(position);
                 }
-                let (lo, hi) = if other < i { (other, i) } else { (i, other) };
-                lower_adj[hi].push(lo);
+                true
+            });
+        }
+    })
+}
+
+/// Longest-path levels of the graph that orders every read pair by position.
+///
+/// `reads(node, out)` appends the positions read by `node`. In path order, a
+/// node first takes one past the levels of the earlier nodes it reads; earlier
+/// nodes that read it have already raised its level. Its level is then final
+/// and is pushed to the later nodes it reads.
+fn levels_in_path_order(
+    visits: usize,
+    mut reads: impl FnMut(usize, &mut Vec<usize>),
+) -> Vec<usize> {
+    let mut levels = vec![0_usize; visits];
+    let mut read = Vec::new();
+    for node in 0..visits {
+        read.clear();
+        reads(node, &mut read);
+        for &other in &read {
+            if other < node {
+                levels[node] = levels[node].max(levels[other] + 1);
+            }
+        }
+        let level = levels[node];
+        for &other in &read {
+            if other > node {
+                levels[other] = levels[other].max(level + 1);
             }
         }
     }
-    let mut node_level = vec![0_usize; n];
-    for hi in 0..n {
-        node_level[hi] = lower_adj[hi]
-            .iter()
-            .map(|&lo| node_level[lo] + 1)
-            .max()
-            .unwrap_or(0);
-    }
-    node_level
+    levels
 }
 
 /// Group visits by dependency level, keeping path order within each level.
@@ -287,14 +287,14 @@ mod tests {
         check: impl FnOnce(&PreparedPass<'_>),
     ) {
         let visits = path.nrows();
-        let shape = array![fields.ncols() as i64];
+        let shape = array![fields.ncols()];
         let configs: Vec<_> = (0..fields.nrows()).map(|_| two_neighbors()).collect();
         let ti = Array2::from_shape_fn((fields.nrows(), 4), |(_, i)| (i % 2) as f64);
         let ranges = Array1::ones(fields.nrows());
         let u_start = Array1::zeros(visits);
         let u_fallback = Array2::zeros((visits, 1));
         let domain = Array1::zeros(visits);
-        let ti_shape = array![4_i64];
+        let ti_shape = array![4_usize];
         let penalty = Array1::<f64>::zeros(0);
         let inputs = PassInputs {
             training: TrainingImages {
@@ -305,7 +305,6 @@ mod tests {
             },
             grid: Grid {
                 shape: shape.view(),
-                fields: fields.view(),
                 conditioned: conditioned.view(),
                 active_mask: mask.as_ref().map(|mask| mask.view()),
             },
@@ -326,10 +325,36 @@ mod tests {
                 scan_fraction: 1.0,
                 random_scan: false,
                 partial_boundary: false,
-                num_threads: 1,
+                num_threads: Some(1),
             },
         };
-        check(&inputs.prepare(mode).expect("valid test pass"));
+        check(
+            &inputs
+                .prepare(fields.view(), mode)
+                .expect("valid test pass"),
+        );
+    }
+
+    /// Selected neighbour cells of one variable, as the node kernel reads them.
+    fn selected(
+        pass: &PreparedPass<'_>,
+        mode: PassMode,
+        node: usize,
+        variable: usize,
+    ) -> Vec<usize> {
+        let mut cells = Vec::new();
+        select_neighbors(pass, node, variable, |_, flat| {
+            let usable = mode.is_cleanup()
+                || !matches!(
+                    simulation_dependency(pass, node, variable, flat),
+                    Dependency::Unavailable
+                );
+            if usable {
+                cells.push(flat);
+            }
+            usable
+        });
+        cells
     }
 
     #[test]
@@ -344,16 +369,13 @@ mod tests {
                 array![[-1_i64], [1_i64], [-2_i64], [2_i64]],
                 |pass| {
                     if mode.is_cleanup() {
-                        let cleanup = build_cleanup_neighbor_cache(pass);
-                        assert_eq!(cleanup[0].by_variable[0].len(), 1);
-                        assert_eq!(cleanup[0].by_variable[0][0].flat, 2);
-                        assert_eq!(cleanup[1].by_variable[0][0].flat, 0);
+                        assert_eq!(selected(pass, mode, 0, 0), [2]);
+                        assert_eq!(selected(pass, mode, 1, 0), [0]);
+                        assert_eq!(cleanup_levels(pass), [0, 1]);
                     } else {
-                        let (cache, levels) = build_neighbor_cache(pass);
-                        assert!(cache[0].by_variable[0].is_empty());
-                        assert_eq!(cache[1].by_variable[0].len(), 1);
-                        assert_eq!(cache[1].by_variable[0][0].flat, 0);
-                        assert_eq!(levels, [0, 1]);
+                        assert!(selected(pass, mode, 0, 0).is_empty());
+                        assert_eq!(selected(pass, mode, 1, 0), [0]);
+                        assert_eq!(simulation_levels(pass), [0, 1]);
                     }
                 },
             );
@@ -370,9 +392,9 @@ mod tests {
             None,
             array![[-1_i64], [1]],
             |pass| {
-                let (cache, levels) = build_neighbor_cache(pass);
-                assert_eq!(cache[0].by_variable[0][0].flat, 1);
-                assert!(cache[0].by_variable[1].is_empty());
+                assert_eq!(selected(pass, PassMode::Simulation, 0, 0), [1]);
+                assert!(selected(pass, PassMode::Simulation, 0, 1).is_empty());
+                let levels = simulation_levels(pass);
                 assert_eq!(levels, [0, 1, 2]);
                 assert_eq!(group_levels(&levels), vec![vec![0], vec![1], vec![2]]);
             },
@@ -400,9 +422,8 @@ mod tests {
 
     #[test]
     fn cleanup_levels_order_mutual_neighbours_by_visit_position() {
-        // Three colinear eligible nodes 0,1,2 at positions 0,1,2 with nearest
-        // neighbours: each adjacent pair is an edge, so levels are 0,1,2 (a
-        // chain) -- the Gauss-Seidel sweep cannot parallelise colinear reads.
+        // Three colinear nodes read their adjacent nodes, so the levels form a
+        // chain: the Gauss–Seidel sweep cannot parallelise colinear reads.
         with_pass(
             PassMode::Cleanup,
             array![[0_i64], [1_i64], [2_i64]],
@@ -410,11 +431,79 @@ mod tests {
             array![[0_u8, 0, 0]],
             None,
             array![[-1_i64], [1_i64]],
-            |pass| {
-                let cache = build_cleanup_neighbor_cache(pass);
-                let levels = build_cleanup_levels(&cache, &pass.positions);
-                assert_eq!(levels, [0, 1, 2]);
-            },
+            |pass| assert_eq!(cleanup_levels(pass), [0, 1, 2]),
         );
+    }
+
+    /// Previous construction: collect every lower-position neighbour of each
+    /// node from both endpoints, then take levels in path order.
+    fn adjacency_levels(reads: &[Vec<usize>]) -> Vec<usize> {
+        let mut lower_adj = vec![Vec::new(); reads.len()];
+        for (node, read) in reads.iter().enumerate() {
+            for &other in read {
+                if other != node {
+                    lower_adj[node.max(other)].push(node.min(other));
+                }
+            }
+        }
+        let mut levels = vec![0_usize; reads.len()];
+        for node in 0..reads.len() {
+            levels[node] = lower_adj[node]
+                .iter()
+                .map(|&lower| levels[lower] + 1)
+                .max()
+                .unwrap_or(0);
+        }
+        levels
+    }
+
+    fn path_order_levels(reads: &[Vec<usize>]) -> Vec<usize> {
+        levels_in_path_order(reads.len(), |node, out| out.extend(&reads[node]))
+    }
+
+    #[test]
+    fn path_order_levels_handle_edges_found_from_the_later_node() {
+        // Node 2 reads 3 before 1. Pushing to 3 before node 2's own level is
+        // final would give [0, 1, 2, 1] and let 3 run beside 1.
+        let reads = vec![vec![], vec![0], vec![3, 1], vec![]];
+        assert_eq!(path_order_levels(&reads), [0, 1, 2, 3]);
+        assert_eq!(adjacency_levels(&reads), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn path_order_levels_match_adjacency_levels() {
+        let mut state = 5_u64;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % bound
+        };
+        // Every directed read graph on up to four visits, in both read orders.
+        for visits in 1..=4_usize {
+            let pairs: Vec<(usize, usize)> = (0..visits)
+                .flat_map(|a| (0..visits).map(move |b| (a, b)))
+                .filter(|(a, b)| a != b)
+                .collect();
+            for bits in 0..1_u32 << pairs.len() {
+                let mut reads = vec![Vec::new(); visits];
+                for (index, &(a, b)) in pairs.iter().enumerate() {
+                    if bits >> index & 1 == 1 {
+                        reads[a].push(b);
+                    }
+                }
+                assert_eq!(path_order_levels(&reads), adjacency_levels(&reads));
+                reads.iter_mut().for_each(|read| read.reverse());
+                assert_eq!(path_order_levels(&reads), adjacency_levels(&reads));
+            }
+        }
+        // Larger random graphs with self reads and duplicates.
+        for _ in 0..2000 {
+            let visits = 1 + next(64) as usize;
+            let reads: Vec<Vec<usize>> = (0..visits)
+                .map(|_| (0..next(9)).map(|_| next(visits as u64) as usize).collect())
+                .collect();
+            assert_eq!(path_order_levels(&reads), adjacency_levels(&reads));
+        }
     }
 }

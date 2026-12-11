@@ -28,9 +28,7 @@ mod gstools_core {
     use crate::field::{summator, summator_fourier, summator_incompr};
     use crate::krige::{calculator_field_krige, calculator_field_krige_and_variance};
     #[pymodule_export]
-    use crate::mps_bindings::{
-        mps_api_version_py, mps_cleanup_pass_py, mps_dist_block_py, mps_simulate_py,
-    };
+    use crate::mps_bindings::{mps_api_version_py, mps_cleanup_pass_py, mps_simulate_py};
     use crate::variogram::{
         variogram_directional, variogram_ma_structured, variogram_structured,
         variogram_unstructured,
