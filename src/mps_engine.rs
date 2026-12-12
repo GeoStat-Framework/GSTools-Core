@@ -4,8 +4,8 @@
 //! per-node computation and a deterministic level scheduler: neighbour
 //! selection, search-window construction, candidate scanning, retrieval,
 //! variation adjustment, and SG writes. Nodes in one dependency level are
-//! independent and may be evaluated by one simulation-local Rayon pool; their
-//! results are committed in path order after the level completes.
+//! independent and may be evaluated in parallel; their results are committed
+//! in path order after the level completes.
 
 mod input;
 mod node;
@@ -22,6 +22,38 @@ use node::{simulate_node, NodeScratch};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use schedule::{cleanup_levels, group_levels, simulation_levels};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Where the nodes of a level are evaluated.
+enum Workers {
+    Serial,
+    /// The current Rayon pool, used for the default thread count.
+    Current,
+    /// A pool for an explicit thread count, shared by all passes.
+    Pool(Arc<ThreadPool>),
+}
+
+/// Pool with `threads` workers, built on first use and then reused by every
+/// pass of every run, cleanup passes included.
+fn shared_pool(threads: usize) -> Result<Arc<ThreadPool>, MpsError> {
+    static POOLS: OnceLock<Mutex<HashMap<usize, Arc<ThreadPool>>>> = OnceLock::new();
+    // No code panics while holding the lock, so a poisoned map is still valid.
+    let mut pools = POOLS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pool) = pools.get(&threads) {
+        return Ok(Arc::clone(pool));
+    }
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(|error| format!("could not build MPS Rayon pool: {error}"))?;
+    let pool = Arc::new(pool);
+    pools.insert(threads, Arc::clone(&pool));
+    Ok(pool)
+}
 
 /// Scheduler diagnostics from one simulation.
 pub struct SimulationOutput {
@@ -146,15 +178,12 @@ fn run_pass(
     } else {
         1
     };
-    let pool: Option<ThreadPool> = if used_threads > 1 {
-        Some(
-            ThreadPoolBuilder::new()
-                .num_threads(used_threads)
-                .build()
-                .map_err(|error| format!("could not build MPS Rayon pool: {error}"))?,
-        )
+    let workers_used = if used_threads == 1 {
+        Workers::Serial
+    } else if used_threads == rayon::current_num_threads() {
+        Workers::Current
     } else {
-        None
+        Workers::Pool(shared_pool(used_threads)?)
     };
 
     let pass = match mode {
@@ -179,18 +208,19 @@ fn run_pass(
             let domain = &inputs.domains[inputs.path_domain[node]];
             simulate_node(node, snapshot, inputs, domain, mode, scratch)
         };
-        let results: Vec<_> = if let Some(pool) = &pool {
-            pool.install(|| {
-                ready
-                    .par_iter()
-                    .map_init(NodeScratch::default, calculate)
-                    .collect()
-            })
-        } else {
+        let parallel = || -> Vec<_> {
             ready
+                .par_iter()
+                .map_init(NodeScratch::default, calculate)
+                .collect()
+        };
+        let results: Vec<_> = match &workers_used {
+            Workers::Serial => ready
                 .iter()
                 .map(|node| calculate(&mut serial_scratch, node))
-                .collect()
+                .collect(),
+            Workers::Current => parallel(),
+            Workers::Pool(pool) => pool.install(parallel),
         };
         // All nodes in a level read the same snapshot. Commit in ready-node
         // order after the serial or indexed-parallel calculation finishes, so
@@ -314,6 +344,19 @@ mod tests {
                 .used_threads,
             1
         );
+    }
+
+    #[test]
+    fn explicit_thread_counts_reuse_one_pool() {
+        // A count no other test uses, so the pool is built here.
+        let first = shared_pool(5).unwrap();
+        let (fields, output) = categorical_fixture(Some(5), MIN_PARALLEL_NODES);
+        let (again, _) = categorical_fixture(Some(5), MIN_PARALLEL_NODES);
+        assert_eq!(output.used_threads, 5);
+        assert_eq!(fields, again);
+        let second = shared_pool(5).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &shared_pool(6).unwrap()));
     }
 
     #[test]
