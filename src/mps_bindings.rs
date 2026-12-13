@@ -225,9 +225,8 @@ fn writable<'py>(fields: &Bound<'py, PyArray2<f64>>) -> PyResult<PyReadwriteArra
 /// Borrow the NumPy inputs of one engine call.
 ///
 /// The engine runs while attached to the interpreter and reads these views
-/// directly, as the other Core functions do. Callers must not mutate the
-/// input arrays from other native threads during the call. The engine
-/// writes only to its own output fields.
+/// directly, as the other Core functions do. No other thread may use these
+/// arrays during the call. The engine writes only to `grid["fields"]`.
 fn pass_inputs<'a>(
     converted: &'a Converted,
     training: &'a PyTraining<'_>,
@@ -279,8 +278,8 @@ fn pass_inputs<'a>(
 ///
 /// `grid["fields"]` must be a writable float64 array of shape
 /// `(n_variables, sg_size)`; it is simulated in place. The other NumPy inputs
-/// are read in place, so no other thread may modify them until the call
-/// returns. Invalid inputs are rejected before any write.
+/// are read in place. No other thread may use any of these arrays until the
+/// call returns. Invalid inputs are rejected before any write.
 #[pyfunction(name = "mps_simulate")]
 pub(crate) fn mps_simulate_py(
     training: PyTraining<'_>,
