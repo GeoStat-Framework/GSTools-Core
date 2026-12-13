@@ -277,9 +277,10 @@ fn pass_inputs<'a>(
 /// Run one Direct Sampling simulation in place and return its diagnostics.
 ///
 /// `grid["fields"]` must be a writable float64 array of shape
-/// `(n_variables, sg_size)`; it is simulated in place. The other NumPy inputs
-/// are read in place. No other thread may use any of these arrays until the
-/// call returns. Invalid inputs are rejected before any write.
+/// `(n_variables, sg_size)`. The engine borrows the training images and updates
+/// the fields in place. No other thread may use any of the arrays until the
+/// call returns. Invalid inputs are rejected before any write. A nonfinite
+/// result raises an error and may leave the fields partly updated.
 #[pyfunction(name = "mps_simulate")]
 pub(crate) fn mps_simulate_py(
     training: PyTraining<'_>,
@@ -319,7 +320,8 @@ pub(crate) fn mps_simulate_py(
 /// Run one Gauss–Seidel cleanup pass in place and return its diagnostics.
 ///
 /// `grid["fields"]` is the complete field, refreshed in place, with the
-/// same requirements as for [`mps_simulate_py`].
+/// same requirements and error behavior as `mps_simulate`. No other thread
+/// may use any of the arrays until the call returns.
 #[pyfunction(name = "mps_cleanup_pass")]
 pub(crate) fn mps_cleanup_pass_py(
     training: PyTraining<'_>,
