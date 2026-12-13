@@ -439,8 +439,8 @@ pub struct BlockInputs<'a> {
 
 /// Distance of one data event at each candidate centre, in input order.
 ///
-/// Uses the scanner's per-candidate arithmetic. Candidates without
-/// support are $+\infty$. Returns an error for
+/// Uses the scanner's per-candidate arithmetic. Masked candidates and
+/// variation events without support are $+\infty$. Returns an error for
 /// inconsistent lengths, out-of-bounds gathers, invalid weights or values,
 /// a nonpositive range or exponent, or a penalty metric.
 pub fn dist_block(inputs: &BlockInputs<'_>) -> Result<Array1<f64>, MpsError> {
