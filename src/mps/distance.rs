@@ -225,13 +225,19 @@ pub(super) fn categorical_candidate_distance(
 
 /// Penalty cost $T_{s,t}$ for one flattened `ncat x ncat` matrix.
 ///
-/// Codes are read from `f64` values. A negative or out-of-range code costs
-/// `1.0`, a full mismatch.
+/// Codes are read from `f64` values. A negative, out-of-range or non-integer
+/// code costs `1.0`, a full mismatch, as under the plain categorical metric.
 #[inline]
 fn penalty_cost(penalty: &[f64], offset: usize, ncat: usize, sim_val: f64, ti_val: f64) -> f64 {
     let sim_code = sim_val as usize;
     let ti_code = ti_val as usize;
-    if sim_val < 0.0 || ti_val < 0.0 || sim_code >= ncat || ti_code >= ncat {
+    if sim_val < 0.0
+        || ti_val < 0.0
+        || sim_val.fract() != 0.0
+        || ti_val.fract() != 0.0
+        || sim_code >= ncat
+        || ti_code >= ncat
+    {
         return 1.0;
     }
     penalty[offset + sim_code * ncat + ti_code]
@@ -786,6 +792,9 @@ mod tests {
         assert_abs_diff_eq!(penalty_cost(&penalty, 0, 2, 1.0, 1.0), 0.0);
         // out-of-range codes fall back to full mismatch 1.0 (no panic).
         assert_abs_diff_eq!(penalty_cost(&penalty, 0, 2, 5.0, 0.0), 1.0);
+        // non-integer codes are a full mismatch, not truncated to a code.
+        assert_abs_diff_eq!(penalty_cost(&penalty, 0, 2, 0.7, 0.0), 1.0);
+        assert_abs_diff_eq!(penalty_cost(&penalty, 0, 2, 1.0, 1.5), 1.0);
     }
 
     #[test]
