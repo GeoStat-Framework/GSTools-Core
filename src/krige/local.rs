@@ -123,8 +123,9 @@ pub(crate) struct LocalKrigeStats {
     /// Fields that reused weights of an earlier mask from the per-target
     /// hash map.
     pub(crate) n_hits_hash: usize,
-    /// (target, field) pairs left as NaN (fewer than `min_neighbors`,
-    /// including targets without neighbors).
+    /// (target, field) pairs left as NaN: fewer than `min_neighbors`
+    /// (including targets without neighbors) or an unknown (non-finite)
+    /// drift at the target.
     pub(crate) n_skipped: usize,
     /// (target, field) pairs kriged **without drift** because there were
     /// not more neighbors with data than constraints (see
@@ -341,8 +342,13 @@ fn krige_target(
     }
     let k = nbrs.len();
 
-    // --- once per target: full neighborhood system ----------------------
-    let full = FullSystem::new(ctx, &nbrs, &dists);
+    // full neighborhood system, built once per target when the first system
+    // is solved
+    let mut full: Option<FullSystem> = None;
+
+    // unknown drift at the target: fields kriged with drift stay NaN
+    let drift_no = ctx.drift_cond.nrows();
+    let drift_known = ctx.drift_target.column(j).iter().all(|v| v.is_finite());
 
     // --- per field: key, cache lookup, apply -----------------------------
     let words = k.div_ceil(64);
@@ -362,9 +368,14 @@ fn krige_target(
             stats.n_skipped += 1;
             continue;
         }
+        let drift_used = drift_terms_used(count, ctx.unbiased, drift_no);
+        if drift_used > 0 && !drift_known {
+            stats.n_skipped += 1;
+            continue;
+        }
         // too few neighbors for the drift: solved without drift (see
         // `drift_terms_used`; done in `solve_subsystem`, counted here)
-        if drift_terms_used(count, ctx.unbiased, ctx.drift_cond.nrows()) < ctx.drift_cond.nrows() {
+        if drift_used < drift_no {
             stats.n_without_drift += 1;
         }
 
@@ -382,12 +393,13 @@ fn krige_target(
                     idx
                 }
                 None => {
-                    let entry = full.solve_subsystem(ctx, j, &nbrs, &key).ok_or(
-                        KrigeError::SingularSystem {
+                    let entry = full
+                        .get_or_insert_with(|| FullSystem::new(ctx, &nbrs, &dists))
+                        .solve_subsystem(ctx, j, &nbrs, &key)
+                        .ok_or(KrigeError::SingularSystem {
                             target_index: j,
                             field_index: t,
-                        },
-                    )?;
+                        })?;
                     stats.n_solves += 1;
                     entries.push(entry);
                     let idx = entries.len() - 1;
@@ -1034,11 +1046,31 @@ mod tests {
                 let (got, want) = (res.field.column(j), reference.field.column(j));
                 if j == 2 {
                     assert!(got.iter().all(|v| v.is_nan()), "{bad}: {got}");
+                    assert!(error_of(&res).column(j).iter().all(|v| v.is_nan()));
                 } else {
                     assert_eq!(got, want, "{bad}: target {j}");
                 }
             }
+            // no system is solved for that target, its 2 fields are skipped
+            assert_eq!(res.stats.n_solves, 4);
+            assert_eq!(res.stats.n_skipped, 2);
         }
+    }
+
+    #[test]
+    fn unknown_drift_target_does_not_matter_if_the_drift_is_dropped() {
+        // field 0 has 2 neighbors with data (too few for the drift, so
+        // ordinary kriging), field 1 has all 20 (needs the drift)
+        let mut data = make_data(20, 1, 2, 0.0, 9);
+        data.cond_val.slice_mut(s![0, 2..]).fill(f64::NAN);
+        data.drift_target[[0, 0]] = f64::NAN;
+        let res = data.run(true, FULL_RADIUS, 1, None);
+        let (field, error) = data.reference(0, 0, true, FULL_RADIUS).unwrap();
+        assert_close(res.field[[0, 0]], field);
+        assert_close(error_of(&res)[[0, 0]], error);
+        assert!(res.field[[1, 0]].is_nan());
+        assert_eq!(res.stats.n_without_drift, 1);
+        assert_eq!(res.stats.n_skipped, 1);
     }
 
     // --- one field, small hand-made data -----------------------------------
