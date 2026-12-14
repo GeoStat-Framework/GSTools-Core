@@ -37,7 +37,6 @@ rayon = "1.10"
 kiddo = { version = "6.3.2", default-features = false }
 # Cholesky for the local kriging systems (single-threaded per solve, no default features)
 faer = { version = "0.24", default-features = false, features = ["std", "linalg"] }
-scirs2-special = "0.6.5"
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

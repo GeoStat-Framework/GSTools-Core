@@ -1,11 +1,8 @@
 //! Runtime covariance models.
 //!
 //! A [`CovModel`] is created with one constructor per model
-//! ([`CovModel::gaussian`], [`CovModel::exponential`], [`CovModel::matern`],
-//! [`CovModel::spherical`]), which validates the parameters and precomputes
-//! what would otherwise be recomputed on every one of the O(n²) pairwise
-//! evaluations needed to fill a kriging LHS/RHS: for Matérn `sqrt(nu)` and
-//! the constant log-prefactor.
+//! ([`CovModel::gaussian`], [`CovModel::exponential`],
+//! [`CovModel::spherical`]), which validates the parameters.
 //!
 //! Formulas follow gstools' own `CovModel.cor` convention exactly (see
 //! `gstools/covmodel/models.py`): `correlation(r) = cor(r / len_rescaled)`,
@@ -14,11 +11,10 @@
 //! `CovModel.len_rescaled`), so a custom rescale factor needs no extra
 //! handling here.
 
-use std::f64::consts::LN_2;
 use std::fmt;
 
 /// Invalid parameter of a covariance model (holds the rejected value).
-// `ModelError::InvalidNu` reads better than `ModelError::Nu`
+// `ModelError::InvalidVar` reads better than `ModelError::Var`
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ModelError {
@@ -28,8 +24,6 @@ pub(crate) enum ModelError {
     InvalidLenRescaled(f64),
     /// `nugget` is not finite and `>= 0`
     InvalidNugget(f64),
-    /// `nu` is not finite and `> 0`
-    InvalidNu(f64),
 }
 
 impl fmt::Display for ModelError {
@@ -40,7 +34,6 @@ impl fmt::Display for ModelError {
                 write!(f, "len_rescaled must be finite and > 0, got {v}")
             }
             Self::InvalidNugget(v) => write!(f, "nugget must be finite and >= 0, got {v}"),
-            Self::InvalidNu(v) => write!(f, "nu must be finite and > 0, got {v}"),
         }
     }
 }
@@ -54,7 +47,7 @@ pub(crate) const ZERO_DIST_TOL: f64 = 1e-8;
 
 /// A validated covariance model. Distances are isotropic (positions already
 /// isometrized). The fields are private, so a model can only be created by
-/// the constructors and the precomputed values always match the parameters.
+/// the constructors and its parameters are always valid.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CovModel {
     /// variance (sill without nugget)
@@ -63,7 +56,7 @@ pub(crate) struct CovModel {
     len_rescaled: f64,
     /// nugget
     nugget: f64,
-    /// the model function and its precomputed constants
+    /// the model function
     kind: Kind,
 }
 
@@ -74,43 +67,8 @@ enum Kind {
     Gaussian,
     /// `cor(h) = exp(-h)`
     Exponential,
-    /// `cor(h) = 2^(1-nu)/Gamma(nu) * (sqrt(nu) h)^nu * K_nu(sqrt(nu) h)`
-    Matern {
-        /// smoothness parameter
-        nu: f64,
-        /// `sqrt(nu)`
-        sqrt_nu: f64,
-        /// `ln(2^(1-nu) / Gamma(nu)) = (1 - nu) ln 2 - ln Gamma(nu)`
-        log_prefactor: f64,
-    },
     /// `cor(h) = 1 - 1.5 h + 0.5 h^3` for `h < 1`, else 0
     Spherical,
-}
-
-/// Matérn normalized correlation function, following gstools'
-/// `Matern.cor` (`gstools/covmodel/models.py`) term for term:
-/// `cor(h) = 2^(1-nu)/Gamma(nu) * (sqrt(nu) h)^nu * K_nu(sqrt(nu) h)`,
-/// evaluated via a single `exp(...)` of the log-transformed prefactor to
-/// avoid overflow in `Gamma(nu)` for large `nu`, and via the Gaussian
-/// far-field approximation for `nu > 20` where the exact term underflows.
-fn matern_cor(nu: f64, sqrt_nu: f64, log_prefactor: f64, h: f64) -> f64 {
-    // for nu > 20 we just use the gaussian model
-    if nu > 20.0 {
-        return (-(h / 2.0).powi(2)).exp();
-    }
-    if h <= 0.0 {
-        return 1.0;
-    }
-    // calculate by log-transformation to prevent numerical errors
-    let x = sqrt_nu * h;
-    let res = (log_prefactor + nu * x.ln()).exp() * scirs2_special::kv(nu, x);
-    // if nu >> 1 we get errors for the farfield, there 0 is approached;
-    // covariance is positive
-    if res.is_finite() {
-        res.max(0.0)
-    } else {
-        0.0
-    }
 }
 
 impl CovModel {
@@ -126,24 +84,6 @@ impl CovModel {
         nugget: f64,
     ) -> Result<Self, ModelError> {
         Self::new(var, len_rescaled, nugget, Kind::Exponential)
-    }
-
-    /// Matérn model with smoothness `nu > 0`.
-    pub(crate) fn matern(
-        var: f64,
-        len_rescaled: f64,
-        nugget: f64,
-        nu: f64,
-    ) -> Result<Self, ModelError> {
-        if !(nu.is_finite() && nu > 0.0) {
-            return Err(ModelError::InvalidNu(nu));
-        }
-        let kind = Kind::Matern {
-            nu,
-            sqrt_nu: nu.sqrt(),
-            log_prefactor: (1.0 - nu) * LN_2 - scirs2_special::loggamma(nu),
-        };
-        Self::new(var, len_rescaled, nugget, kind)
     }
 
     /// Spherical model with compact support,
@@ -179,11 +119,6 @@ impl CovModel {
         match self.kind {
             Kind::Gaussian => (-(h * h)).exp(),
             Kind::Exponential => (-h).exp(),
-            Kind::Matern {
-                nu,
-                sqrt_nu,
-                log_prefactor,
-            } => matern_cor(nu, sqrt_nu, log_prefactor, h),
             Kind::Spherical => {
                 // compact support: the polynomial is exactly 0 at h = 1
                 let h = h.min(1.0);
@@ -231,7 +166,6 @@ mod tests {
         for spec in [
             CovModel::gaussian(2.0, 3.0, 0.1),
             CovModel::exponential(2.0, 3.0, 0.1),
-            CovModel::matern(2.0, 3.0, 0.1, 2.5),
             CovModel::spherical(2.0, 3.0, 0.1),
         ] {
             let model = build(spec);
@@ -240,89 +174,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn matern_half_integer_matches_hand_derived_closed_forms() {
-        // cor(h) = P_n(x) * exp(-x), x = sqrt(nu) * h, len_rescaled = 1 so
-        // r = h directly.
-        type ClosedForm = fn(f64) -> f64;
-        let cases: [(f64, ClosedForm); 3] = [
-            (0.5, |x| (-x).exp()),
-            (1.5, |x| (1.0 + x) * (-x).exp()),
-            (2.5, |x| (1.0 + x + x * x / 3.0) * (-x).exp()),
-        ];
-        for (nu, closed_form) in cases {
-            let model = build(CovModel::matern(1.0, 1.0, 0.0, nu));
-            for h in [0.1, 0.5, 1.0, 2.0, 5.0] {
-                let x = nu.sqrt() * h;
-                let expected = closed_form(x);
-                let got = model.correlation(h);
-                assert!(
-                    (got - expected).abs() < 1e-10,
-                    "nu={nu} h={h}: got {got}, expected {expected}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn matern_matches_gstools_reference_for_arbitrary_nu() {
-        // Reference values from gstools' own `Matern.cor` (scipy.special
-        // loggamma/kv), computed independently in Python. `nu=25.0` exceeds
-        // the nu > 20 cutoff, so it exercises the Gaussian far-field
-        // fallback branch instead of loggamma/kv.
-        let cases: [(f64, [(f64, f64); 5]); 4] = [
-            (
-                0.3,
-                [
-                    (0.1, 0.833946507020263),
-                    (0.5, 0.5818747118092827),
-                    (1.0, 0.40558180689489187),
-                    (2.0, 0.21171026561635017),
-                    (5.0, 0.0350803447153922),
-                ],
-            ),
-            (
-                1.3,
-                [
-                    (0.1, 0.9913055665037315),
-                    (0.5, 0.8601699813844405),
-                    (1.0, 0.6366803171828707),
-                    (2.0, 0.2917074599714008),
-                    (5.0, 0.01714790657015862),
-                ],
-            ),
-            (
-                3.7,
-                [
-                    (0.1, 0.996583355039885),
-                    (0.5, 0.9196887797390918),
-                    (1.0, 0.727966937380819),
-                    (2.0, 0.3296887012120744),
-                    (5.0, 0.00832512681464761),
-                ],
-            ),
-            (
-                25.0,
-                [
-                    (0.1, 0.9975031223974601),
-                    (0.5, 0.9394130628134758),
-                    (1.0, 0.7788007830714049),
-                    (2.0, 0.36787944117144233),
-                    (5.0, 0.0019304541362277093),
-                ],
-            ),
-        ];
-        for (nu, points) in cases {
-            let model = build(CovModel::matern(1.0, 1.0, 0.0, nu));
-            for (h, expected) in points {
-                let got = model.correlation(h);
-                assert!(
-                    (got - expected).abs() < 1e-9,
-                    "nu={nu} h={h}: got {got}, expected {expected}"
-                );
-            }
-        }
-    }
     #[test]
     fn spherical_matches_reference() {
         // cor(h) = 1 - 1.5 h + 0.5 h^3 for h < 1, else 0; with
@@ -356,13 +207,12 @@ mod tests {
     }
 
     #[test]
-    fn constructors_precompute_the_model_constants() {
+    fn constructors_store_the_parameters() {
         // the length scale is taken as given (rescaled on the Python side)
         for model in [
             CovModel::gaussian(1.5, 4.0, 0.2),
             CovModel::exponential(1.5, 4.0, 0.2),
             CovModel::spherical(1.5, 4.0, 0.2),
-            CovModel::matern(1.5, 4.0, 0.2, 1.3),
         ] {
             let model = build(model);
             assert_eq!(
@@ -370,33 +220,12 @@ mod tests {
                 (1.5, 4.0, 0.2)
             );
         }
-        // Matérn: ln(2^(1-nu) / Gamma(nu)), Gamma(2.5) = 3 sqrt(pi) / 4
-        let model = build(CovModel::matern(1.0, 1.0, 0.0, 2.5));
-        let Kind::Matern {
-            sqrt_nu,
-            log_prefactor,
-            ..
-        } = model.kind
-        else {
-            panic!("not a Matérn model");
-        };
-        assert_eq!(sqrt_nu, 2.5f64.sqrt());
-        let expected = (2f64.powf(-1.5) / (3.0 * std::f64::consts::PI.sqrt() / 4.0)).ln();
-        assert!((log_prefactor - expected).abs() < 1e-14);
     }
 
     #[test]
     fn spherical_rejects_invalid_len_rescaled() {
         let err = CovModel::spherical(1.0, 0.0, 0.0).unwrap_err();
         assert_eq!(err, ModelError::InvalidLenRescaled(0.0));
-    }
-
-    #[test]
-    fn rejects_non_positive_nu() {
-        for nu in [0.0, -1.5] {
-            let err = CovModel::matern(1.0, 1.0, 0.0, nu).unwrap_err();
-            assert_eq!(err, ModelError::InvalidNu(nu));
-        }
     }
 
     #[test]
@@ -414,10 +243,6 @@ mod tests {
             assert!(matches!(
                 exponential(1.0, 1.0, bad),
                 Err(ModelError::InvalidNugget(_))
-            ));
-            assert!(matches!(
-                CovModel::matern(1.0, 1.0, 0.0, bad),
-                Err(ModelError::InvalidNu(_))
             ));
         }
     }

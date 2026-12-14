@@ -7,7 +7,7 @@
 //! - [randomization methods](field) for the random field generation
 //! - the [matrix operations](krige) of the kriging methods
 //! - local (moving-neighborhood) kriging of one or many fields at once, with
-//!  the Gaussian, Exponential, Matérn and Spherical covariance models
+//!   the Gaussian, Exponential and Spherical covariance models
 //! - the [variogram estimation](variogram)
 //!
 //! [GSTools]: https://github.com/GeoStat-Framework/GSTools
@@ -45,7 +45,7 @@ mod gstools_core {
     /// Covariance model for local kriging (`calc_field_krige_local`).
     ///
     /// Created with one constructor per model, e.g.
-    /// `CovModel.matern(var=1.0, len_rescaled=10.0, nugget=0.0, nu=1.5)`.
+    /// `CovModel.gaussian(var=1.0, len_rescaled=10.0, nugget=0.0)`.
     /// `len_rescaled` is the length scale divided by the rescale factor
     /// (gstools' `CovModel.len_rescaled`). Invalid parameters raise a
     /// `ValueError`.
@@ -72,15 +72,6 @@ mod gstools_core {
         #[pyo3(signature = (var, len_rescaled, nugget))]
         fn exponential(var: f64, len_rescaled: f64, nugget: f64) -> PyResult<Self> {
             CovModel::exponential(var, len_rescaled, nugget)
-                .map(Self)
-                .map_err(model_error)
-        }
-
-        /// Matérn model with smoothness `nu > 0`.
-        #[staticmethod]
-        #[pyo3(signature = (var, len_rescaled, nugget, nu))]
-        fn matern(var: f64, len_rescaled: f64, nugget: f64, nu: f64) -> PyResult<Self> {
-            CovModel::matern(var, len_rescaled, nugget, nu)
                 .map(Self)
                 .map_err(model_error)
         }
