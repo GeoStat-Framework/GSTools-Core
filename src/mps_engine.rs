@@ -172,6 +172,7 @@ fn run_pass(
     let num_threads = inputs
         .search
         .num_threads
+        .filter(|&threads| threads > 0)
         .unwrap_or_else(rayon::current_num_threads);
     let used_threads = if num_threads > 1 && inputs.path_flat.len() >= MIN_PARALLEL_NODES {
         num_threads
@@ -338,11 +339,15 @@ mod tests {
             assert_eq!(default.used_threads, expected.min(2));
             assert_eq!(default_fields, serial_fields);
         }
+        // `Some(0)` means the default count, like `None`.
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let (zero_fields, zero) = pool.install(|| categorical_fixture(Some(0), MIN_PARALLEL_NODES));
+        let (_, default) = pool.install(|| categorical_fixture(None, MIN_PARALLEL_NODES));
+        assert_eq!(zero.used_threads, 2);
+        assert_eq!(zero.used_threads, default.used_threads);
         assert_eq!(
-            categorical_fixture(Some(0), MIN_PARALLEL_NODES)
-                .1
-                .used_threads,
-            1
+            zero_fields,
+            categorical_fixture(Some(1), MIN_PARALLEL_NODES).0
         );
     }
 
