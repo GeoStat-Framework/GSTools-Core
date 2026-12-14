@@ -66,7 +66,8 @@ def gen_krige(path, seed):
 
 
 if __name__ == '__main__':
-    path = Path('input')
+    path = Path(__file__).resolve().parent / 'input'
+    path.mkdir(exist_ok=True)
     seed = 19031977
 
     gen_field_summate(path, seed)

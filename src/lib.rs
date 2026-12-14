@@ -1,7 +1,7 @@
 //! GSTools-Core
 //!
 //! `gstools_core` is a Rust implementation of the core algorithms of [GSTools].
-//! At the moment, it is a drop in replacement for the Cython code included in GSTools.
+//! It provides the native backend for GSTools.
 //!
 //! This crate includes
 //! - [randomization methods](field) for the random field generation
@@ -9,6 +9,7 @@
 //! - local (moving-neighborhood) kriging of one or many fields at once, with
 //!   the Gaussian, Exponential and Spherical covariance models
 //! - the [variogram estimation](variogram)
+//! - [Direct Sampling simulation and cleanup](mps_engine) for multiple-point statistics
 //!
 //! [GSTools]: https://github.com/GeoStat-Framework/GSTools
 
@@ -19,6 +20,9 @@ use pyo3::prelude::pymodule;
 pub(crate) mod covmodel;
 pub mod field;
 pub mod krige;
+pub mod mps;
+mod mps_bindings;
+pub mod mps_engine;
 mod short_vec;
 pub mod variogram;
 
@@ -28,6 +32,8 @@ mod gstools_core {
     use crate::field::{summator, summator_fourier, summator_incompr};
     use crate::krige::{calc_field_krige_local, LocalKrigeStats};
     use crate::krige::{calculator_field_krige, calculator_field_krige_and_variance};
+    #[pymodule_export]
+    use crate::mps_bindings::{mps_api_version_py, mps_cleanup_pass_py, mps_simulate_py};
     use crate::variogram::{
         variogram_directional, variogram_ma_structured, variogram_structured,
         variogram_unstructured,

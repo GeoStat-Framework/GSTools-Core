@@ -42,10 +42,22 @@ jobs:
 
   linux:
     needs: [check]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
-        target: [x86_64, i686]
+        include:
+          - target: x86_64
+            manylinux: auto
+            runner: ubuntu-latest
+          # The CentOS 7 i686 image relies on the retired package repositories.
+          # Built, not tested; 32-bit is covered by Windows x86.
+          # Add tests once https://github.com/actions/runner-images/issues/14790 is fixed.
+          - target: i686
+            manylinux: "2_28"
+            # Ubuntu 26.04 Docker networking fails in the 32-bit bootstrap.
+            # Revisit after actions/runner-images#14790.
+            runner: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -56,13 +68,15 @@ jobs:
         uses: messense/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          manylinux: auto
+          manylinux: ${{ matrix.manylinux }}
           args: --release --out dist
       - name: Install built wheel
         if: matrix.target == 'x86_64'
         run: |
+          pip install "numpy>=1.20"
           pip install gstools-core --no-index --find-links dist --force-reinstall --no-deps
-          python -c "import gstools_core"
+          pip install pytest
+          python -m pytest tests
       - name: Upload Wheels Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -94,8 +108,10 @@ jobs:
           args: --release --out dist
       - name: Install built wheel
         run: |
+          pip install "numpy>=1.20"
           pip install gstools-core --no-index --find-links dist --force-reinstall --no-deps
-          python -c "import gstools_core"
+          pip install pytest
+          python -m pytest tests
       - name: Upload Wheels Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -104,44 +120,43 @@ jobs:
 
   macos:
     needs: [check]
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        target: [macos-13, macos-14]
+        include:
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            python_arch: x64
+            machine: x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            python_arch: arm64
+            machine: arm64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.11"
+          architecture: ${{ matrix.python_arch }}
       - name: Install Rust toolchain
         uses: actions-rs/toolchain@v1
         with:
           profile: minimal
           toolchain: stable
           default: true
-      - name: Build wheels - x86_64
-        if: matrix.target == 'macos-13'
+      - name: Build native wheel
         uses: messense/maturin-action@v1
         with:
-          target: x86_64
+          target: ${{ matrix.target }}
           args: --release --out dist
-      - name: Build wheels - arm64
-        uses: messense/maturin-action@v1
-        with:
-          target: aarch64-apple-darwin
-          args: --release --out dist
-      - name: Install built wheel
+      - name: Install and check native wheel
         run: |
-          pip install gstools-core --no-index --find-links dist --force-reinstall --no-deps
-          python -c "import gstools_core"
-      - name: Build wheels - universal2
-        uses: messense/maturin-action@v1
-        with:
-          args: --release --out dist
-      - name: Install built wheel - universal2
-        run: |
-          pip install gstools-core --no-index --find-links dist --force-reinstall --no-deps
-          python -c "import gstools_core"
+          python -c "import platform; assert platform.machine() == '${{ matrix.machine }}'"
+          python -m pip install "numpy>=1.20"
+          python -m pip install gstools-core --no-index --find-links dist --force-reinstall --no-deps
+          python -m pip install pytest
+          python -m pytest tests
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:

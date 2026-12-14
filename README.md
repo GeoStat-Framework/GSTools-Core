@@ -16,6 +16,9 @@ This crate includes
 - local (moving-neighborhood) kriging of one or many fields at once, with
   the Gaussian, Exponential and Spherical covariance models
 - the variogram estimation
+- the Multiple Point Statistics Direct Sampling engine, including categorical
+  and continuous distances, masked training images, and deterministic
+  node-level Rayon scheduling
 
 The documentation can be found [here][doc_link].
 
