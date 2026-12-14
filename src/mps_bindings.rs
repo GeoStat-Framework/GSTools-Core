@@ -13,17 +13,17 @@ use numpy::{
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-/// Strict fallbacks, levels, largest level, workers and collapsed lags.
-type MpsSimulationPyOutput = (usize, usize, usize, usize, usize);
+/// Strict fallbacks and collapsed lags of one engine call.
+type MpsPyOutput = (usize, usize);
 
-/// Strict fallbacks, collapsed lags and workers.
-type MpsCleanupPyOutput = (usize, usize, usize);
-
-/// Revision of the MPS native interface: grouped engine inputs with in-place
-/// fields. GSTools checks it before calling the engine.
+/// Revision of the MPS native interface. GSTools checks it before calling
+/// the engine.
+///
+/// 1: grouped engine inputs with in-place fields.
+/// 2: both engine calls return `(strict_fallbacks, collapsed_lags)`.
 #[pyfunction(name = "mps_api_version")]
 pub(crate) fn mps_api_version_py() -> u32 {
-    1
+    2
 }
 
 #[derive(FromPyObject)]
@@ -274,7 +274,9 @@ fn pass_inputs<'a>(
     }
 }
 
-/// Run one Direct Sampling simulation in place and return its diagnostics.
+/// Run one Direct Sampling simulation in place.
+///
+/// Returns the number of strict-boundary fallbacks and collapsed lags.
 ///
 /// `grid["fields"]` must be a writable float64 array of shape
 /// `(n_variables, sg_size)`. The engine borrows the training images and updates
@@ -289,7 +291,7 @@ pub(crate) fn mps_simulate_py(
     offsets: PyReadonlyArray2<'_, i64>,
     variables: PyVariables<'_>,
     search: PySearch,
-) -> PyResult<MpsSimulationPyOutput> {
+) -> PyResult<MpsPyOutput> {
     let PyGrid {
         shape,
         fields,
@@ -308,16 +310,12 @@ pub(crate) fn mps_simulate_py(
         &variables.penalty,
     );
     let output = simulate_engine(&inputs, fields.as_array_mut())?;
-    Ok((
-        output.strict_fallback_count,
-        output.level_count,
-        output.max_ready_width,
-        output.used_threads,
-        output.collapsed_lag_count,
-    ))
+    Ok((output.strict_fallback_count, output.collapsed_lag_count))
 }
 
-/// Run one Gauss–Seidel cleanup pass in place and return its diagnostics.
+/// Run one Gauss–Seidel cleanup pass in place.
+///
+/// Returns the number of strict-boundary fallbacks and collapsed lags.
 ///
 /// `grid["fields"]` is the complete field, refreshed in place, with the
 /// same requirements and error behavior as `mps_simulate`. No other thread
@@ -330,7 +328,7 @@ pub(crate) fn mps_cleanup_pass_py(
     offsets: PyReadonlyArray2<'_, i64>,
     variables: PyVariables<'_>,
     search: PySearch,
-) -> PyResult<MpsCleanupPyOutput> {
+) -> PyResult<MpsPyOutput> {
     let PyGrid {
         shape,
         fields,
@@ -349,9 +347,5 @@ pub(crate) fn mps_cleanup_pass_py(
         &variables.penalty,
     );
     let output = cleanup_pass_engine(&inputs, fields.as_array_mut())?;
-    Ok((
-        output.strict_fallback_count,
-        output.collapsed_lag_count,
-        output.used_threads,
-    ))
+    Ok((output.strict_fallback_count, output.collapsed_lag_count))
 }
