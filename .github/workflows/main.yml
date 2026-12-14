@@ -51,6 +51,8 @@ jobs:
             manylinux: auto
             runner: ubuntu-latest
           # The CentOS 7 i686 image relies on the retired package repositories.
+          # Built, not tested; 32-bit is covered by Windows x86.
+          # Add tests once https://github.com/actions/runner-images/issues/14790 is fixed.
           - target: i686
             manylinux: "2_28"
             # Ubuntu 26.04 Docker networking fails in the 32-bit bootstrap.
