@@ -22,7 +22,6 @@ use node::{simulate_node, NodeScratch};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use schedule::{cleanup_levels, group_levels, simulation_levels};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Where the nodes of a level are evaluated.
@@ -34,25 +33,41 @@ enum Workers {
     Pool(Arc<ThreadPool>),
 }
 
-/// Pool with `threads` workers, built on first use and then reused by every
-/// pass of every run, cleanup passes included.
-fn shared_pool(threads: usize) -> Result<Arc<ThreadPool>, MpsError> {
-    static POOLS: OnceLock<Mutex<HashMap<usize, Arc<ThreadPool>>>> = OnceLock::new();
-    // No code panics while holding the lock, so a poisoned map is still valid.
-    let mut pools = POOLS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(pool) = pools.get(&threads) {
-        return Ok(Arc::clone(pool));
+/// Cache of the most recently used explicit-count pool.
+///
+/// Only one pool is kept, so idle workers cannot accumulate. A
+/// replaced pool is dropped once the last pass using it finishes.
+#[derive(Default)]
+struct PoolCache {
+    slot: Option<(usize, Arc<ThreadPool>)>,
+}
+
+impl PoolCache {
+    fn get(&mut self, threads: usize) -> Result<Arc<ThreadPool>, MpsError> {
+        if let Some((cached, pool)) = &self.slot {
+            if *cached == threads {
+                return Ok(Arc::clone(pool));
+            }
+        }
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|error| format!("could not build MPS Rayon pool: {error}"))?;
+        let pool = Arc::new(pool);
+        self.slot = Some((threads, Arc::clone(&pool)));
+        Ok(pool)
     }
-    let pool = ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|error| format!("could not build MPS Rayon pool: {error}"))?;
-    let pool = Arc::new(pool);
-    pools.insert(threads, Arc::clone(&pool));
-    Ok(pool)
+}
+
+/// Pool with `threads` workers, built on first use and then reused by every
+/// pass of every run with the same count, cleanup passes included.
+fn shared_pool(threads: usize) -> Result<Arc<ThreadPool>, MpsError> {
+    static POOL: OnceLock<Mutex<PoolCache>> = OnceLock::new();
+    // No code panics while holding the lock, so a poisoned cache is still valid.
+    POOL.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(threads)
 }
 
 /// Scheduler diagnostics from one simulation.
@@ -353,15 +368,19 @@ mod tests {
 
     #[test]
     fn explicit_thread_counts_reuse_one_pool() {
-        // A count no other test uses, so the pool is built here.
-        let first = shared_pool(5).unwrap();
         let (fields, output) = categorical_fixture(Some(5), MIN_PARALLEL_NODES);
         let (again, _) = categorical_fixture(Some(5), MIN_PARALLEL_NODES);
         assert_eq!(output.used_threads, 5);
         assert_eq!(fields, again);
-        let second = shared_pool(5).unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
-        assert!(!Arc::ptr_eq(&first, &shared_pool(6).unwrap()));
+        // A local cache: the global one is shared with concurrently running tests.
+        let mut cache = PoolCache::default();
+        let first = cache.get(5).unwrap();
+        assert!(Arc::ptr_eq(&first, &cache.get(5).unwrap()));
+        let other = cache.get(6).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+        // Only the latest count is kept: the cache no longer holds the first pool.
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert!(Arc::ptr_eq(&other, &cache.get(6).unwrap()));
     }
 
     #[test]
