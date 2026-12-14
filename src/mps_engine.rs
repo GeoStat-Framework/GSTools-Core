@@ -240,7 +240,8 @@ fn run_pass(
         };
         // All nodes in a level read the same snapshot. Commit in ready-node
         // order after the serial or indexed-parallel calculation finishes, so
-        // the first error in path order is reported at any thread count.
+        // the same error, the first in level-then-commit order, is reported at
+        // any thread count. Earlier levels are already written by then.
         for result in results {
             let result = result?;
             strict_fallback_count += result.strict_fallback_count;
