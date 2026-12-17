@@ -67,9 +67,9 @@ pub(crate) struct ScanOrder {
 
 /// Box of candidate centres in TI coordinates, enumerated in C order.
 pub(crate) struct ScanWindow<'a> {
-    lo: ArrayView1<'a, i64>,
-    shape: ArrayView1<'a, usize>,
-    ti_strides: ArrayView1<'a, i64>,
+    lo: &'a [i64],
+    shape: &'a [usize],
+    ti_strides: &'a [i64],
     size: usize,
 }
 
@@ -77,9 +77,9 @@ impl<'a> ScanWindow<'a> {
     /// Returns `None` for an empty window or one whose size overflows `usize`.
     /// The caller guarantees that every centre lies inside the TI.
     pub(crate) fn new(
-        lo: ArrayView1<'a, i64>,
-        shape: ArrayView1<'a, usize>,
-        ti_strides: ArrayView1<'a, i64>,
+        lo: &'a [i64],
+        shape: &'a [usize],
+        ti_strides: &'a [i64],
     ) -> Option<Self> {
         let dim = lo.len();
         if dim == 0 || shape.len() != dim || ti_strides.len() != dim {
@@ -122,7 +122,7 @@ pub(crate) struct ScanAnchor {
     pub(crate) flat: usize,
 }
 
-pub(crate) fn penalty_slice(view: ArrayView1<'_, f64>) -> Cow<'_, [f64]> {
+pub(crate) fn contiguous_slice<T: Clone>(view: ArrayView1<'_, T>) -> Cow<'_, [T]> {
     // Strided views must be copied in logical row-major order.
     match view.to_slice() {
         Some(slice) => Cow::Borrowed(slice),
@@ -479,9 +479,9 @@ mod tests {
                 .map(|v| PreparedEvent {
                     ti: TiRow::new(ti.row(v)),
                     event: EventView {
-                        values: ArrayView1::from(values[v].as_slice()),
-                        lags: ArrayView1::from(lags[v].as_slice()),
-                        weights: ArrayView1::from(weights[v].as_slice()),
+                        values: &values[v],
+                        lags: &lags[v],
+                        weights: &weights[v],
                     },
                     variable_weight: variable_weights[v],
                     metric: match (v + case) % 6 {
@@ -498,7 +498,12 @@ mod tests {
                 .collect();
             let total = ndarray::Array1::from_iter(events.iter().map(|e| e.variable_weight)).sum();
             let (lo, shape, strides) = (array![0_i64], array![size], array![1_i64]);
-            let window = ScanWindow::new(lo.view(), shape.view(), strides.view()).unwrap();
+            let window = ScanWindow::new(
+                lo.as_slice().unwrap(),
+                shape.as_slice().unwrap(),
+                strides.as_slice().unwrap(),
+            )
+            .unwrap();
             // Thresholds include exact candidate distances and their neighbours.
             let threshold = match case % 6 {
                 0 | 1 => 0.0,
@@ -677,7 +682,12 @@ mod tests {
         targets: Option<&[usize]>,
     ) -> Option<usize> {
         let (lo, shape, strides) = (array![0_i64], array![size as usize], array![1_i64]);
-        let window = ScanWindow::new(lo.view(), shape.view(), strides.view()).unwrap();
+        let window = ScanWindow::new(
+            lo.as_slice().unwrap(),
+            shape.as_slice().unwrap(),
+            strides.as_slice().unwrap(),
+        )
+        .unwrap();
         let total = ndarray::Array1::from_iter(vars.iter().map(|var| var.weight)).sum();
         let events: Vec<_> = vars
             .iter()
@@ -685,9 +695,9 @@ mod tests {
             .map(|var| PreparedEvent {
                 ti: TiRow::new(ti.row(var.row)),
                 event: EventView {
-                    values: ArrayView1::from(var.values),
-                    lags: ArrayView1::from(var.lags),
-                    weights: ArrayView1::from(var.weights),
+                    values: var.values,
+                    lags: var.lags,
+                    weights: var.weights,
                 },
                 variable_weight: var.weight,
                 metric: var.metric,

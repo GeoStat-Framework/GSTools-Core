@@ -558,9 +558,9 @@ pub(super) fn simulate_node(
             PreparedEvent {
                 ti: TiRow::new(ti.row(variable)),
                 event: EventView {
-                    values: ArrayView1::from(event.values.as_slice()),
-                    lags: ArrayView1::from(support.lags.as_slice()),
-                    weights: ArrayView1::from(support.weights.as_slice()),
+                    values: &event.values,
+                    lags: &support.lags,
+                    weights: &support.weights,
                 },
                 variable_weight: config.weight,
                 metric: config.metric,
@@ -578,12 +578,8 @@ pub(super) fn simulate_node(
             // An empty window was rejected above, so the extent is positive.
             .map(|(&lo, &hi)| (hi - lo + 1) as usize),
     );
-    let window = ScanWindow::new(
-        ArrayView1::from(win_lo.as_slice()),
-        ArrayView1::from(win_shape.as_slice()),
-        ArrayView1::from(ti_strides.as_slice()),
-    )
-    .ok_or("MPS search window is empty or exceeds the training image")?;
+    let window = ScanWindow::new(win_lo, win_shape, ti_strides)
+        .ok_or("MPS search window is empty or exceeds the training image")?;
     let win_size = window.size();
     let max_scan = 1_usize.max(win_size.min((scan_fraction * domain.size as f64) as usize));
     let start = (u_start[node] * win_size as f64) as usize;
