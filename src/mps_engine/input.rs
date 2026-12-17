@@ -1,6 +1,6 @@
 use super::schedule::{OffsetTable, PositionMap};
 use super::{c_strides, PassMode};
-use crate::mps::{penalty_slice, Metric, MpsError};
+use crate::mps::{contiguous_slice, Metric, MpsError};
 use ndarray::{s, ArrayView1, ArrayView2, ArrayView3, Axis};
 use std::borrow::Cow;
 
@@ -523,7 +523,7 @@ impl<'a> PassInputs<'a> {
             path_domain,
             domains,
             variables: self.variables.configs,
-            penalty: penalty_slice(self.variables.penalty),
+            penalty: contiguous_slice(self.variables.penalty),
             grid: self.grid,
             path: self.path,
             search: self.search,
