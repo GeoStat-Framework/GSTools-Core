@@ -67,11 +67,7 @@ pub(crate) struct ScanWindow<'a> {
 impl<'a> ScanWindow<'a> {
     /// Returns `None` for an empty window or one whose size overflows `usize`.
     /// The caller guarantees that every centre lies inside the TI.
-    pub(crate) fn new(
-        lo: &'a [i64],
-        shape: &'a [usize],
-        ti_strides: &'a [i64],
-    ) -> Option<Self> {
+    pub(crate) fn new(lo: &'a [i64], shape: &'a [usize], ti_strides: &'a [i64]) -> Option<Self> {
         let dim = lo.len();
         if dim == 0 || shape.len() != dim || ti_strides.len() != dim {
             return None;
