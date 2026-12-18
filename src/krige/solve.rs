@@ -32,7 +32,9 @@
 //!
 //! Entry points:
 //! * [`solve_saddle_point`] - the system given by entry functions (used by
-//!   local kriging)
+//!   local kriging), split into [`solve_fast`] (Cholesky + Schur
+//!   complement) and [`solve_fallback`] (dense), which local kriging also
+//!   calls one by one to check the drift in between
 //! * [`solve_dense`] - general dense solver, the fallback
 //! * `solve_kriging` (tests only) - the same as `solve_saddle_point` for an
 //!   assembled matrix, a reference for the tests (with `build_lhs` /
@@ -224,8 +226,8 @@ fn solve_cholesky_schur(
     x.iter().all(|v| v.is_finite())
 }
 
-/// Solve the saddle-point system (see module docs): Cholesky + Schur
-/// complement, and if that fails [`solve_dense`] on the same entries.
+/// Solve the saddle-point system (see module docs): [`solve_fast`], and if
+/// that fails [`solve_fallback`].
 ///
 /// # Arguments
 /// * `k`, `p` - number of neighbors and constraints
@@ -242,10 +244,39 @@ pub(crate) fn solve_saddle_point(
     rhs: &[f64],
     x: &mut Vec<f64>,
 ) -> Result<(), SingularSystem> {
-    if with_workspace(|ws| solve_cholesky_schur(ws, k, p, &cov, &con, rhs, x)) {
+    if solve_fast(k, p, &cov, &con, rhs, x) {
         return Ok(());
     }
-    // fallback: full (k + p, k + p) matrix, LU then SVD least squares
+    solve_fallback(k, p, cov, con, rhs, x)
+}
+
+/// The fast path of [`solve_saddle_point`]: Cholesky + Schur complement.
+/// `false` if `C` or the Schur complement is not (numerically) positive
+/// definite, e.g. for neighbors at the same position without nugget or
+/// (nearly) linearly dependent constraint columns; `x` is then unspecified.
+/// Arguments as in [`solve_saddle_point`].
+pub(crate) fn solve_fast(
+    k: usize,
+    p: usize,
+    cov: impl Fn(usize, usize) -> f64,
+    con: impl Fn(usize, usize) -> f64,
+    rhs: &[f64],
+    x: &mut Vec<f64>,
+) -> bool {
+    with_workspace(|ws| solve_cholesky_schur(ws, k, p, cov, con, rhs, x))
+}
+
+/// The fallback of [`solve_saddle_point`]: [`solve_dense`] (LU, then SVD
+/// least squares) on the full `(k + p, k + p)` matrix. Arguments as in
+/// [`solve_saddle_point`].
+pub(crate) fn solve_fallback(
+    k: usize,
+    p: usize,
+    cov: impl Fn(usize, usize) -> f64,
+    con: impl Fn(usize, usize) -> f64,
+    rhs: &[f64],
+    x: &mut Vec<f64>,
+) -> Result<(), SingularSystem> {
     let n = k + p;
     let mut lhs = Array2::<f64>::zeros((n, n));
     for a in 0..k {

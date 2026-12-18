@@ -183,10 +183,12 @@ mod gstools_core {
     ///
     /// A target without neighbors (or fewer than `min_neighbors`) is NaN,
     /// counted in `stats["n_skipped"]`. Fields with `<= unbiased + drift
-    /// terms` neighbors are kriged without drift (all drift terms dropped),
-    /// counted in `stats["n_without_drift"]`. A target with a non-finite
-    /// drift is NaN in all fields kriged with drift, also counted in
-    /// `stats["n_skipped"]`.
+    /// terms` neighbors, or with a drift at the target that contradicts the
+    /// drift at the neighbors (e.g. the same elevation at all neighbors,
+    /// another one at the target), are kriged without drift (all drift
+    /// terms dropped), counted in `stats["n_without_drift"]`. A target with
+    /// a non-finite drift is NaN in all fields kriged with drift, also
+    /// counted in `stats["n_skipped"]`.
     #[pyfunction(name = "calc_field_krige_local")]
     #[pyo3(signature = (
         cond_pos, cond_val, target_pos, model, cond_err, drift_cond,

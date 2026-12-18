@@ -55,11 +55,13 @@
 //! n < min_neighbors  ->  NaN  (n = 0: always NaN, no error)
 //! n <= p             ->  ALL DRIFT TERMS DROPPED: ordinary kriging
 //!                        (simple kriging if not unbiased)
+//! drift contradicts  ->  ALL DRIFT TERMS DROPPED (see below)
 //! otherwise          ->  kriging as requested
 //! ```
 //!
-//! Which case applies depends only on `n`, so it is part of the cached
-//! solution of a neighbor mask. The rule lives in [`drift_terms_used`].
+//! Which case applies depends only on the neighbors with data (and the
+//! target), so it is part of the cached solution of a neighbor mask. The
+//! rules live in [`drift_terms_used`] and [`drift_contradicts`].
 //!
 //! # Too few neighbors for the drift: why the drift is dropped
 //!
@@ -71,6 +73,24 @@
 //! `h0` lies outside `[h1, h2]`. With one neighbor there is no solution at
 //! all. Ordinary kriging is well-defined for any `n >= 1`. The returned
 //! kriging variance is the one of the system actually solved.
+//!
+//! # A drift that contradicts the neighbors: why the drift is dropped
+//!
+//! With enough neighbors the constraints can still contradict each other.
+//! External drift kriging with the same elevation `h` at all neighbors
+//! (flat terrain, or a covariate that is 0 everywhere around) asks for
+//! `sum w = 1` and `h sum w = h0`, impossible for `h0 != h`: the data
+//! carry no information on how the value changes with the drift. The
+//! least-squares fallback of the solver would return a compromise (e.g. a
+//! sum of weights of 2) without any warning. So all drift terms are dropped
+//! in that case as well, see [`drift_contradicts`]. Dependent drift terms
+//! that the target fits (target at the same elevation, or for a linear
+//! drift neighbors on a straight line and the target on that line) only
+//! repeat a constraint and are kept.
+//!
+//! Contradicting constraints are always (nearly) linearly dependent, and
+//! then the fast path of the solver (Cholesky + Schur complement) fails. So
+//! the check only runs in that rare case and costs nothing otherwise.
 
 use std::collections::HashMap;
 
@@ -80,7 +100,7 @@ use rayon::prelude::*;
 
 use crate::covmodel::CovModel;
 use crate::krige::neighbors::Neighbors;
-use crate::krige::solve::solve_saddle_point;
+use crate::krige::solve::{solve_fallback, solve_fast, solve_saddle_point};
 use crate::krige::KrigeError;
 
 /// Number of drift terms to use for a neighborhood of `n_neighbors`
@@ -101,6 +121,68 @@ pub(crate) fn drift_terms_used(n_neighbors: usize, unbiased: bool, drift_no: usi
     } else {
         drift_no
     }
+}
+
+/// Relative tolerance of [`numerical_rank`]: a column counts as linearly
+/// dependent on the earlier ones if not more than `DRIFT_EPS` of its length
+/// is left after removing their part. The check only runs after the fast
+/// solver rejected a system. Its pivot tolerance (`1e-12`, see
+/// [`crate::krige::solve`]) applies to squared lengths (the Schur complement
+/// `F^T C^-1 F`), so this is its square root.
+const DRIFT_EPS: f64 = 1e-6;
+
+/// Numerical rank of the columns of `mat` (column-major, `rows` rows):
+/// modified Gram-Schmidt in place, counting the columns with more than
+/// `DRIFT_EPS` of their length left. A zero column doesn't count.
+fn numerical_rank(rows: usize, mat: &mut [f64]) -> usize {
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    // columns `0..rank` hold an orthonormal basis of the columns so far
+    let mut rank = 0;
+    for q in 0..mat.len() / rows {
+        let (basis, rest) = mat.split_at_mut(rank * rows);
+        let col = &mut rest[(q - rank) * rows..(q - rank + 1) * rows];
+        let length = dot(col, col).sqrt();
+        for b in basis.chunks_exact(rows) {
+            let part = dot(b, col);
+            col.iter_mut().zip(b).for_each(|(v, x)| *v -= part * x);
+        }
+        let left = dot(col, col).sqrt();
+        if left > DRIFT_EPS * length {
+            col.iter_mut().for_each(|v| *v /= left);
+            // move it next to the basis
+            let start = (q - rank) * rows;
+            rest.copy_within(start..start + rows, 0);
+            rank += 1;
+        }
+    }
+    rank
+}
+
+/// Whether the constraints `F^T w = f` of a neighborhood contradict each
+/// other, so the drift has to be dropped (see the module docs).
+///
+/// `con(i, q)` is the constraint column `q` at neighbor `i` (`k`
+/// neighbors, `p` constraints: ones for unbiasedness, then the drift
+/// values), `f` the constraint values at the target.
+///
+/// That is the case if the columns of `F` are linearly dependent, but `f`
+/// doesn't follow the same dependence: `[F; f^T]` then has a higher rank
+/// than `F`. With linearly independent columns there is always a solution
+/// (and the fast solver succeeds, so this is only called if it fails).
+pub(crate) fn drift_contradicts(
+    k: usize,
+    p: usize,
+    con: impl Fn(usize, usize) -> f64,
+    f: &[f64],
+) -> bool {
+    let gather = |rows: usize| -> Vec<f64> {
+        (0..p)
+            .flat_map(|q| (0..rows).map(move |i| (q, i)))
+            .map(|(q, i)| if i < k { con(i, q) } else { f[q] })
+            .collect()
+    };
+    let rank = numerical_rank(k, &mut gather(k));
+    rank < p && numerical_rank(k + 1, &mut gather(k + 1)) > rank
 }
 
 /// Euclidean distance between two points (columns of a position array).
@@ -129,7 +211,9 @@ pub(crate) struct LocalKrigeStats {
     pub(crate) n_skipped: usize,
     /// (target, field) pairs kriged **without drift** because there were
     /// not more neighbors with data than constraints (see
-    /// [`drift_terms_used`]). Always 0 without drift terms.
+    /// [`drift_terms_used`]) or the drift at the target contradicts the
+    /// drift at the neighbors (see [`drift_contradicts`]). Always 0 without
+    /// drift terms.
     pub(crate) n_without_drift: usize,
     /// Largest number of distinct masks cached for one target.
     pub(crate) max_masks_per_target: usize,
@@ -155,7 +239,8 @@ pub(crate) struct LocalKrigeResult {
     /// Raw kriging estimate, NaN where fewer than `min_neighbors` were
     /// available (always NaN without neighbors). Kriged without drift where
     /// `n <= unbiased + drift terms` neighbors were available (see
-    /// [`drift_terms_used`]).
+    /// [`drift_terms_used`]) or the drift contradicts the neighbors (see
+    /// [`drift_contradicts`]).
     pub(crate) field: Array2<f64>,
     /// Raw `rhs . weights` (not yet `sill - error`), NaN like `field`.
     /// `None` if the variance was not requested (`return_var = false`).
@@ -202,6 +287,10 @@ pub(crate) struct LocalKrigeResult {
 /// * `n <= p`: **all drift terms are dropped**, the value is ordinary
 ///   kriging (simple kriging if `unbiased` is false). Counted in
 ///   [`LocalKrigeStats::n_without_drift`]. See [`drift_terms_used`].
+/// * drift at the target contradicts the drift at the neighbors (e.g. the
+///   same elevation at all neighbors, another one at the target): **all
+///   drift terms are dropped** as well, also counted in
+///   [`LocalKrigeStats::n_without_drift`]. See [`drift_contradicts`].
 /// * otherwise: kriging as requested.
 ///
 /// # Returns
@@ -310,6 +399,8 @@ struct CacheEntry {
     weights: Vec<f64>,
     /// `rhs . weights` of the full system (incl. Lagrange multipliers)
     error: f64,
+    /// whether the drift terms were dropped (counted per field)
+    without_drift: bool,
 }
 
 impl CacheEntry {
@@ -373,12 +464,6 @@ fn krige_target(
             stats.n_skipped += 1;
             continue;
         }
-        // too few neighbors for the drift: solved without drift (see
-        // `drift_terms_used`; done in `solve_subsystem`, counted here)
-        if drift_used < drift_no {
-            stats.n_without_drift += 1;
-        }
-
         // cache lookup: first the previous field's mask (cheap, the common
         // case of consecutive fields without changes), then the hash map of
         // all masks seen for this target, else solve and store
@@ -412,6 +497,11 @@ fn krige_target(
         last_idx = Some(idx);
 
         let entry = &entries[idx];
+        // too few neighbors or a contradicting drift: solved without drift
+        // (see `solve_subsystem`, counted here)
+        if entry.without_drift {
+            stats.n_without_drift += 1;
+        }
         field_col[t] = entry.apply(values);
         if ctx.return_var {
             error_col[t] = entry.error;
@@ -486,8 +576,10 @@ impl FullSystem {
     /// Layout as in the module docs: neighbors, then the unbiasedness
     /// row/column, then the drift rows/columns.
     ///
-    /// **Too few neighbors for the drift** (`kt <= unbiased + drift terms`):
-    /// all drift rows/columns are left out, see [`drift_terms_used`].
+    /// **Too few neighbors for the drift** (`kt <= unbiased + drift terms`)
+    /// or **a drift that contradicts the neighbors**: all drift
+    /// rows/columns are left out, see [`drift_terms_used`] and
+    /// [`drift_contradicts`].
     fn solve_subsystem(
         &self,
         ctx: &Context<'_>,
@@ -498,21 +590,7 @@ impl FullSystem {
         let sel = selected(key, nbrs.len());
         let kt = sel.len();
         let unb = ctx.unbiased as usize;
-        // !!! too few neighbors for the drift -> drop ALL drift terms !!!
-        let drift_no = drift_terms_used(kt, ctx.unbiased, ctx.drift_cond.nrows());
-        let p = unb + drift_no;
-
-        // right-hand side [r; f]
-        let mut rhs = vec![0.0; kt + p];
-        for (a, &ia) in sel.iter().enumerate() {
-            rhs[a] = self.rhs[ia];
-        }
-        if ctx.unbiased {
-            rhs[kt] = 1.0;
-        }
-        for d in 0..drift_no {
-            rhs[kt + unb + d] = ctx.drift_target[[d, j]];
-        }
+        let all_drift = ctx.drift_cond.nrows();
         // constraint column q of neighbor a: 1 (unbiasedness) or drift value
         let con = |a: usize, q: usize| {
             if q < unb {
@@ -521,15 +599,45 @@ impl FullSystem {
                 ctx.drift_cond[[q - unb, nbrs[sel[a]]]]
             }
         };
+        // !!! too few neighbors for the drift -> drop ALL drift terms !!!
+        let mut drift_no = drift_terms_used(kt, ctx.unbiased, all_drift);
+        // right-hand side [r; f] for `drift_no` drift terms
+        let build_rhs = |drift_no: usize| {
+            let mut rhs = vec![0.0; kt + unb + drift_no];
+            for (a, &ia) in sel.iter().enumerate() {
+                rhs[a] = self.rhs[ia];
+            }
+            if ctx.unbiased {
+                rhs[kt] = 1.0;
+            }
+            for d in 0..drift_no {
+                rhs[kt + unb + d] = ctx.drift_target[[d, j]];
+            }
+            rhs
+        };
+        let mut rhs = build_rhs(drift_no);
+        let cov = |a: usize, b: usize| self.cov[[sel[a], sel[b]]];
 
-        // solve on the selected rows/columns (Cholesky + Schur complement,
-        // dense fallback; see `crate::krige::solve`)
-        let mut x = Vec::with_capacity(kt + p);
-        solve_saddle_point(kt, p, |a, b| self.cov[[sel[a], sel[b]]], con, &rhs, &mut x).ok()?;
+        // solve on the selected rows/columns (see `crate::krige::solve`).
+        // The fast path (Cholesky + Schur complement) only fails for
+        // neighbors at the same position or (nearly) dependent constraints,
+        // so only then the drift can contradict the neighbors:
+        // !!! drift that contradicts the neighbors -> drop ALL drift terms !!!
+        let mut x = Vec::with_capacity(rhs.len());
+        if !solve_fast(kt, unb + drift_no, cov, con, &rhs, &mut x) {
+            if drift_no > 0 && drift_contradicts(kt, unb + drift_no, con, &rhs[kt..]) {
+                drift_no = 0;
+                rhs = build_rhs(0);
+                solve_saddle_point(kt, unb, cov, con, &rhs, &mut x).ok()?;
+            } else {
+                solve_fallback(kt, unb + drift_no, cov, con, &rhs, &mut x).ok()?;
+            }
+        }
         Some(CacheEntry {
             neighbors: sel.iter().map(|&i| nbrs[i]).collect(),
             weights: x[..kt].to_vec(),
             error: rhs.iter().zip(&x).map(|(r, w)| r * w).sum(),
+            without_drift: drift_no < all_drift,
         })
     }
 }
@@ -1237,5 +1345,155 @@ mod tests {
         let res = krige_one(&model, &cond_pos, &cond_val, &target_pos, 0.1, false, 100.0);
         assert_eq!(res.field.dim(), (1, 2)); // (fields, targets)
         assert!(res.field.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn numerical_rank_finds_dependent_columns() {
+        let k = 10;
+        let mut rng = Lcg(31);
+        let noise: Vec<f64> = (0..k).map(|_| rng.uniform(-1.0, 1.0)).collect();
+        // the ones and a second column
+        let rank = |col: &dyn Fn(usize) -> f64| {
+            let mut mat: Vec<f64> = (0..k).map(|_| 1.0).chain((0..k).map(col)).collect();
+            numerical_rank(k, &mut mat)
+        };
+        // a multiple of the ones, also with noise below the tolerance
+        assert_eq!(rank(&|_| 100.0), 1);
+        assert_eq!(rank(&|i| 100.0 + 1e-6 * noise[i]), 1);
+        // independent, also if only slightly
+        assert_eq!(rank(&|i| i as f64), 2);
+        assert_eq!(rank(&|i| 100.0 + 1e-3 * noise[i]), 2);
+        // large values (e.g. UTM coordinates) with a small spread
+        assert_eq!(rank(&|i| 5.7e6 + 100.0 * noise[i]), 2);
+        // zero columns don't count, a dependent column in the middle
+        assert_eq!(numerical_rank(k, &mut vec![0.0; 2 * k]), 0);
+        let mut mat: Vec<f64> = (0..3 * k)
+            .map(|n| match n / k {
+                0 => 1.0,
+                1 => 3.0,
+                _ => noise[n % k],
+            })
+            .collect();
+        assert_eq!(numerical_rank(k, &mut mat), 2);
+    }
+
+    #[test]
+    fn drift_contradicts_only_if_the_target_does_not_fit() {
+        let k = 8;
+        let flat = |_: usize, q: usize| if q == 0 { 1.0 } else { 100.0 };
+        assert!(!drift_contradicts(k, 2, flat, &[1.0, 100.0]));
+        assert!(drift_contradicts(k, 2, flat, &[1.0, 200.0]));
+        // a covariate that is 0 at all neighbors
+        let zero = |_: usize, q: usize| if q == 0 { 1.0 } else { 0.0 };
+        assert!(!drift_contradicts(k, 2, zero, &[1.0, 0.0]));
+        assert!(drift_contradicts(k, 2, zero, &[1.0, 5.0]));
+        // without unbiasedness: a zero drift column alone
+        assert!(drift_contradicts(k, 1, |_, _| 0.0, &[5.0]));
+        // independent columns never contradict
+        let varying = |i: usize, q: usize| if q == 0 { 1.0 } else { i as f64 };
+        assert!(!drift_contradicts(k, 2, varying, &[1.0, 1e6]));
+    }
+
+    /// `n` conditioning points in [0, 10]^2 with `t` complete fields and the
+    /// given drift rows, and the given target points and their drift
+    fn drift_data(
+        cond_pos: Array2<f64>,
+        drift_cond: Array2<f64>,
+        target_pos: Array2<f64>,
+        drift_target: Array2<f64>,
+        t: usize,
+    ) -> Data {
+        let n = cond_pos.ncols();
+        let mut rng = Lcg(77);
+        Data {
+            cond_val: Array2::from_shape_fn((t, n), |_| rng.uniform(-1.0, 1.0)),
+            cond_err: Array1::from_elem(n, 0.1),
+            cond_pos,
+            target_pos,
+            drift_cond,
+            drift_target,
+        }
+    }
+
+    #[test]
+    fn contradicting_drift_is_dropped() {
+        // external drift with the same value at all neighbors (flat terrain:
+        // 100, a covariate that is 0 around), the second target doesn't fit
+        let (n, t) = (12, 3);
+        let mut rng = Lcg(5);
+        let cond_pos = Array2::from_shape_fn((2, n), |_| rng.uniform(0.0, 10.0));
+        let target_pos = array![[5.0, 5.0], [5.0, 5.0]];
+        for level in [100.0, 0.0] {
+            let data = drift_data(
+                cond_pos.clone(),
+                Array2::from_elem((1, n), level),
+                target_pos.clone(),
+                array![[level, level + 100.0]],
+                t,
+            );
+            let res = data.run(true, FULL_RADIUS, 1, None);
+            let ordinary = drift_data(
+                cond_pos.clone(),
+                Array2::zeros((0, n)),
+                target_pos.clone(),
+                Array2::zeros((0, 2)),
+                t,
+            )
+            .run(true, FULL_RADIUS, 1, None);
+            // dropped: exactly ordinary kriging, counted for every field
+            // (one solve, then reused)
+            for f in 0..t {
+                assert_eq!(res.field[[f, 1]], ordinary.field[[f, 1]]);
+                assert_eq!(error_of(&res)[[f, 1]], error_of(&ordinary)[[f, 1]]);
+            }
+            assert_eq!(res.stats.n_without_drift, t);
+            assert_eq!(res.stats.n_solves, 2);
+            // the target that fits only repeats the unbiasedness constraint,
+            // which gives the same weights
+            for f in 0..t {
+                assert!((res.field[[f, 0]] - ordinary.field[[f, 0]]).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn dependent_drift_is_kept_where_the_target_fits() {
+        // universal kriging with a linear drift (x, y), neighbors on the
+        // line y = 5: y only repeats the unbiasedness constraint
+        let (n, t) = (12, 2);
+        let mut rng = Lcg(9);
+        let cond_pos =
+            Array2::from_shape_fn(
+                (2, n),
+                |(d, _)| {
+                    if d == 0 {
+                        rng.uniform(0.0, 10.0)
+                    } else {
+                        5.0
+                    }
+                },
+            );
+        // on the line (inside and beyond its end) and off the line
+        let target_pos = array![[4.0, 12.0, 4.0], [5.0, 5.0, 6.0]];
+        let data = |drift_no: usize| {
+            drift_data(
+                cond_pos.clone(),
+                cond_pos.slice(s![..drift_no, ..]).to_owned(),
+                target_pos.clone(),
+                target_pos.slice(s![..drift_no, ..]).to_owned(),
+                t,
+            )
+            .run(true, FULL_RADIUS, 1, None)
+        };
+        let (res, only_x, ordinary) = (data(2), data(1), data(0));
+        for f in 0..t {
+            // on the line: the trend along the line is kept
+            for j in 0..2 {
+                assert!((res.field[[f, j]] - only_x.field[[f, j]]).abs() < 1e-8);
+            }
+            // off the line: dropped, exactly ordinary kriging
+            assert_eq!(res.field[[f, 2]], ordinary.field[[f, 2]]);
+        }
+        assert_eq!(res.stats.n_without_drift, t);
     }
 }
