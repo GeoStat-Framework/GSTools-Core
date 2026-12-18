@@ -60,19 +60,19 @@ def engine_inputs(fields, mask=None):
 
 
 def test_api_version():
-    assert core.mps_api_version() == 1
+    assert core.mps_api_version() == 2
 
 
 def test_simulate_and_cleanup_update_fields_in_place():
     field = np.full((1, 3), np.nan)
     diagnostics = core.mps_simulate(**engine_inputs(field))
     np.testing.assert_array_equal(field, [[0.0, 1.0, 0.0]])
-    assert diagnostics == (0, 3, 1, 1, 0)
+    assert diagnostics == (0, 0)
 
     simulated = field.copy()
     diagnostics = core.mps_cleanup_pass(**engine_inputs(field))
     np.testing.assert_array_equal(field, simulated)
-    assert diagnostics == (0, 0, 1)
+    assert diagnostics == (0, 0)
 
 
 def test_inactive_cells_stay_missing():
@@ -117,24 +117,25 @@ def test_invalid_input_raises_instead_of_aborting():
     assert result.returncode == 0
 
 
-@pytest.mark.parametrize("threads", [None, 0, 1, 2])
-def test_simulation_is_thread_independent(threads):
-    field = np.full((1, 3), np.nan)
+def wide_simulation(threads, size=600):
+    """Simulate a path long enough for the parallel scheduler.
+
+    The path must reach the engine's 512-node serial cutoff, and visiting
+    every other cell first makes levels wider than one node.
+    """
+    field = np.full((1, size), np.nan)
     inputs = engine_inputs(field)
+    cells = np.concatenate([np.arange(0, size, 2), np.arange(1, size, 2)])
+    inputs["path"]["coords"] = cells.reshape(-1, 1).astype(np.int64)
+    inputs["path"]["u_start"] = (cells % 7) / 7.0
     inputs["search"]["num_threads"] = threads
     core.mps_simulate(**inputs)
-    np.testing.assert_array_equal(field, [[0.0, 1.0, 0.0]])
+    return field
 
 
-def test_default_threads_use_the_rayon_pool():
-    # The global Rayon pool is sized once per process, so use a child.
-    code = (
-        "import numpy as np, gstools_core as core\n"
-        "from test_mps_wheel import engine_inputs\n"
-        "size = 600\n"
-        "inputs = engine_inputs(np.full((1, size), np.nan))\n"
-        "inputs['search']['num_threads'] = None\n"
-        "assert core.mps_simulate(**inputs)[3] == 2\n"
-    )
-    env = dict(os.environ, RAYON_NUM_THREADS="2", PYTHONPATH=str(Path(__file__).parent))
-    subprocess.run([sys.executable, "-c", code], check=True, timeout=120, env=env)
+@pytest.mark.parametrize("threads", [None, 0, 2, 4])
+def test_simulation_is_thread_independent(threads):
+    serial = wide_simulation(1)
+    assert np.isfinite(serial).all()
+    np.testing.assert_array_equal(wide_simulation(threads), serial)
+

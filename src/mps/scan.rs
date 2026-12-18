@@ -7,15 +7,6 @@ use ndarray::ArrayView1;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-fn sequential_position(start: usize, k: usize, size: usize) -> usize {
-    let room = size - start;
-    if k >= room {
-        k - room
-    } else {
-        start + k
-    }
-}
-
 /// Metric applied to a variable's event.
 #[derive(Clone, Copy)]
 pub enum Metric {
@@ -67,20 +58,16 @@ pub(crate) struct ScanOrder {
 
 /// Box of candidate centres in TI coordinates, enumerated in C order.
 pub(crate) struct ScanWindow<'a> {
-    lo: ArrayView1<'a, i64>,
-    shape: ArrayView1<'a, usize>,
-    ti_strides: ArrayView1<'a, i64>,
+    lo: &'a [i64],
+    shape: &'a [usize],
+    ti_strides: &'a [i64],
     size: usize,
 }
 
 impl<'a> ScanWindow<'a> {
     /// Returns `None` for an empty window or one whose size overflows `usize`.
     /// The caller guarantees that every centre lies inside the TI.
-    pub(crate) fn new(
-        lo: ArrayView1<'a, i64>,
-        shape: ArrayView1<'a, usize>,
-        ti_strides: ArrayView1<'a, i64>,
-    ) -> Option<Self> {
+    pub(crate) fn new(lo: &'a [i64], shape: &'a [usize], ti_strides: &'a [i64]) -> Option<Self> {
         let dim = lo.len();
         if dim == 0 || shape.len() != dim || ti_strides.len() != dim {
             return None;
@@ -105,15 +92,39 @@ impl<'a> ScanWindow<'a> {
 
     /// Flat TI index of the centre at C-order `position` in the window.
     fn flat_base(&self, mut position: usize) -> i64 {
+        debug_assert!(position < self.size);
         let mut flat = 0_i64;
-        for axis in (0..self.shape.len()).rev() {
+        for axis in (1..self.shape.len()).rev() {
             let extent = self.shape[axis];
             // The window lies inside the TI, so coordinates fit `i64`.
             let local = (position % extent) as i64;
             position /= extent;
             flat += (self.lo[axis] + local) * self.ti_strides[axis];
         }
-        flat
+        // What is left is the coordinate along the first axis.
+        flat + (self.lo[0] + position as i64) * self.ti_strides[0]
+    }
+
+    /// Flat TI indices of the centres in C order from `start`, wrapping around
+    /// at the end of the window. Only the first centre of a row is located.
+    fn sequential(&self, start: usize) -> impl Iterator<Item = i64> + '_ {
+        let last = self.shape.len() - 1;
+        let (row_len, stride) = (self.shape[last], self.ti_strides[last]);
+        let mut next_row = start;
+        let mut base = 0;
+        let mut left = 0;
+        std::iter::from_fn(move || {
+            if left == 0 {
+                next_row %= self.size;
+                base = self.flat_base(next_row);
+                left = row_len - next_row % row_len;
+                next_row += left;
+            } else {
+                base += stride;
+            }
+            left -= 1;
+            Some(base)
+        })
     }
 }
 
@@ -122,7 +133,7 @@ pub(crate) struct ScanAnchor {
     pub(crate) flat: usize,
 }
 
-pub(crate) fn penalty_slice(view: ArrayView1<'_, f64>) -> Cow<'_, [f64]> {
+pub(crate) fn contiguous_slice<T: Clone>(view: ArrayView1<'_, T>) -> Cow<'_, [T]> {
     // Strided views must be copied in logical row-major order.
     match view.to_slice() {
         Some(slice) => Cow::Borrowed(slice),
@@ -156,61 +167,36 @@ fn bounded_u64(state: &mut u64, bound: u64) -> u64 {
     (product >> 64) as u64
 }
 
-/// Owned copy of the random scan order, for tests.
-#[cfg(test)]
-fn random_scan_positions(win_size: usize, scan_seed: u64, count: usize) -> Vec<usize> {
-    let mut scratch = ScanScratch::default();
-    fill_random_scan_positions(win_size, scan_seed, count, &mut scratch);
-    scratch.positions
-}
+/// Entries of the random scan's virtual array that were swapped. Reused across
+/// nodes and cleared before every scan.
+pub(crate) type ScanScratch = HashMap<usize, usize>;
 
-/// Buffers of the random scan, reused across nodes. They are cleared before
-/// every scan, so the drawn order depends only on the seed and window size.
-#[derive(Default)]
-pub(crate) struct ScanScratch {
-    swapped: HashMap<usize, usize>,
-    positions: Vec<usize>,
-}
-
-/// Write `count` DISTINCT window positions in `[0, win_size)`, uniformly sampled
-/// WITHOUT replacement in a node-local order keyed on `scan_seed`.
+/// Distinct positions in `[0, size)`, uniformly sampled WITHOUT replacement in
+/// an order that depends only on `seed` and `size`.
 ///
-/// Partial Fisher–Yates over the virtual window `[0, win_size)`, with a sparse
-/// map holding only the entries that were swapped, so memory and time are
-/// `O(count)` (the scan budget) — never a full-window permutation. Because the
-/// first draw is uniform over the whole window and each subsequent draw is
-/// uniform over the remaining positions, the generated *prefix* of any length
-/// is an unbiased sample without replacement; every position can appear first.
-/// Determinism is independent of thread scheduling. The positions are written
-/// to `scratch.positions`.
-fn fill_random_scan_positions(
-    win_size: usize,
-    scan_seed: u64,
-    count: usize,
-    scratch: &mut ScanScratch,
-) {
-    let count = count.min(win_size);
+/// Partial Fisher–Yates over a virtual array holding `k` at slot `k`, where
+/// `swapped` stores only the slots that differ. Positions are drawn on demand,
+/// so a scan pays only for the candidates it visits. Every draw is uniform over
+/// the remaining positions, so a prefix of any length is an unbiased sample.
+fn random_positions(
+    size: usize,
+    seed: u64,
+    swapped: &mut ScanScratch,
+) -> impl Iterator<Item = usize> + '_ {
     // Mix the node seed once so a zero seed is not a degenerate SplitMix start.
-    let mut state = scan_seed ^ 0xD1B5_4A32_D192_ED03;
-    // Sparse view of the virtual array a[k] = value currently at slot k; a slot
-    // absent from the map still holds its identity value k.
-    let ScanScratch { swapped, positions } = scratch;
+    let mut state = seed ^ 0xD1B5_4A32_D192_ED03;
     swapped.clear();
-    swapped.reserve(count);
-    positions.clear();
-    positions.reserve(count);
-    let value_at = |swapped: &HashMap<usize, usize>, slot: usize| -> usize {
-        swapped.get(&slot).copied().unwrap_or(slot)
-    };
-    for i in 0..count {
-        // Draw slot j uniformly in [i, win_size); emit a[j], move a[i] into j.
-        let j = i + bounded_u64(&mut state, (win_size - i) as u64) as usize;
-        let drawn = value_at(swapped, j);
-        let displaced = value_at(swapped, i);
-        positions.push(drawn);
-        // Only slot j is read again (future i' > i never revisit slots < i').
-        swapped.insert(j, displaced);
-    }
+    (0..size).map(move |k| {
+        // Draw slot j uniformly in [k, size); emit a[j], move a[k] into j.
+        let j = k + bounded_u64(&mut state, (size - k) as u64) as usize;
+        // Slot k is never read again: later draws only use slots above k.
+        let displaced = swapped.remove(&k).unwrap_or(k);
+        if j == k {
+            displaced
+        } else {
+            swapped.insert(j, displaced).unwrap_or(j)
+        }
+    })
 }
 
 /// Unweighted distance of one variable's event at candidate centre `base`,
@@ -270,12 +256,7 @@ pub(super) fn normalize(distance: f64, active_weight_total: f64) -> f64 {
     }
 }
 
-/// Scan candidate centres in order and return the selected anchor.
-///
-/// With a positive threshold the first candidate below it is accepted;
-/// otherwise a zero distance is accepted at once. Without acceptance the
-/// first minimum in scan order wins. Candidates with NaN distance are never
-/// selected.
+/// Scan the window in the requested order and return the selected anchor.
 pub(crate) fn scan_prepared(
     window: &ScanWindow<'_>,
     events: &[PreparedEvent<'_>],
@@ -285,28 +266,50 @@ pub(crate) fn scan_prepared(
     center_is_eligible: impl Fn(usize) -> bool,
     scratch: &mut ScanScratch,
 ) -> Option<ScanAnchor> {
-    let win_size = window.size;
-    let dsbc = order.threshold <= 0.0;
+    // Each order is lazy and gets its own copy of the scoring loop.
+    if order.random {
+        let bases = random_positions(window.size, order.seed, scratch)
+            .take(order.budget)
+            .map(|position| window.flat_base(position));
+        select_candidate(
+            bases,
+            events,
+            order.threshold,
+            penalty,
+            active_weight_total,
+            center_is_eligible,
+        )
+    } else {
+        let budget = order.budget.min(window.size);
+        select_candidate(
+            window.sequential(order.start).take(budget),
+            events,
+            order.threshold,
+            penalty,
+            active_weight_total,
+            center_is_eligible,
+        )
+    }
+}
+
+/// Select among the candidate centres `bases`, given as flat TI indices.
+///
+/// With a positive threshold the first candidate below it is accepted;
+/// otherwise a zero distance is accepted at once. Without acceptance the
+/// first minimum in scan order wins. Candidates with NaN distance are never
+/// selected.
+fn select_candidate(
+    bases: impl Iterator<Item = i64>,
+    events: &[PreparedEvent<'_>],
+    threshold: f64,
+    penalty: &[f64],
+    active_weight_total: f64,
+    center_is_eligible: impl Fn(usize) -> bool,
+) -> Option<ScanAnchor> {
+    let dsbc = threshold <= 0.0;
     let mut best_distance = f64::INFINITY;
     let mut best_anchor = None;
-    let max_scan = order.budget.min(win_size);
-
-    // Random scan: effective-budget distinct positions, capped to the window,
-    // in a node-local order keyed on this node's seed.
-    if order.random {
-        fill_random_scan_positions(win_size, order.seed, max_scan, scratch);
-    } else {
-        scratch.positions.clear();
-    }
-
-    let start = order.start % win_size;
-    // Without a random prefix, traverse sequentially from `start` and wrap.
-    let sequential_count = if order.random { 0 } else { max_scan };
-    let positions = scratch.positions.iter().copied().chain(
-        (0..sequential_count).map(|scan_index| sequential_position(start, scan_index, win_size)),
-    );
-    for position in positions {
-        let base = window.flat_base(position);
+    for base in bases {
         if !center_is_eligible(base as usize) {
             continue;
         }
@@ -318,7 +321,7 @@ pub(crate) fn scan_prepared(
             Some((last, leading)) => (leading, Some(last)),
             None => (events, None),
         };
-        let bound = best_distance.max(order.threshold);
+        let bound = best_distance.max(threshold);
         let cutoff = |prior, event: &PreparedEvent<'_>| Cutoff {
             prior,
             weight: event.variable_weight,
@@ -352,7 +355,7 @@ pub(crate) fn scan_prepared(
         }
         let distance = normalize(distance, active_weight_total);
 
-        if (dsbc && distance <= 0.0) || (!dsbc && distance < order.threshold) {
+        if (dsbc && distance <= 0.0) || (!dsbc && distance < threshold) {
             return Some(ScanAnchor {
                 flat: base as usize,
             });
@@ -380,6 +383,13 @@ mod tests {
         pub(super) static PRUNED: Cell<usize> = const { Cell::new(0) };
     }
 
+    /// The first `count` positions of the random scan order.
+    fn random_scan_positions(size: usize, seed: u64, count: usize) -> Vec<usize> {
+        random_positions(size, seed, &mut ScanScratch::default())
+            .take(count)
+            .collect()
+    }
+
     /// Scanner without early rejection: score every eligible candidate fully.
     fn reference_scan(
         window: &ScanWindow<'_>,
@@ -393,9 +403,7 @@ mod tests {
         let positions: Vec<usize> = if order.random {
             random_scan_positions(size, order.seed, count)
         } else {
-            (0..count)
-                .map(|k| sequential_position(order.start % size, k, size))
-                .collect()
+            (0..count).map(|k| (order.start + k) % size).collect()
         };
         let mut best = (f64::INFINITY, None);
         for position in positions {
@@ -479,9 +487,9 @@ mod tests {
                 .map(|v| PreparedEvent {
                     ti: TiRow::new(ti.row(v)),
                     event: EventView {
-                        values: ArrayView1::from(values[v].as_slice()),
-                        lags: ArrayView1::from(lags[v].as_slice()),
-                        weights: ArrayView1::from(weights[v].as_slice()),
+                        values: &values[v],
+                        lags: &lags[v],
+                        weights: &weights[v],
                     },
                     variable_weight: variable_weights[v],
                     metric: match (v + case) % 6 {
@@ -498,7 +506,12 @@ mod tests {
                 .collect();
             let total = ndarray::Array1::from_iter(events.iter().map(|e| e.variable_weight)).sum();
             let (lo, shape, strides) = (array![0_i64], array![size], array![1_i64]);
-            let window = ScanWindow::new(lo.view(), shape.view(), strides.view()).unwrap();
+            let window = ScanWindow::new(
+                lo.as_slice().unwrap(),
+                shape.as_slice().unwrap(),
+                strides.as_slice().unwrap(),
+            )
+            .unwrap();
             // Thresholds include exact candidate distances and their neighbours.
             let threshold = match case % 6 {
                 0 | 1 => 0.0,
@@ -677,7 +690,12 @@ mod tests {
         targets: Option<&[usize]>,
     ) -> Option<usize> {
         let (lo, shape, strides) = (array![0_i64], array![size as usize], array![1_i64]);
-        let window = ScanWindow::new(lo.view(), shape.view(), strides.view()).unwrap();
+        let window = ScanWindow::new(
+            lo.as_slice().unwrap(),
+            shape.as_slice().unwrap(),
+            strides.as_slice().unwrap(),
+        )
+        .unwrap();
         let total = ndarray::Array1::from_iter(vars.iter().map(|var| var.weight)).sum();
         let events: Vec<_> = vars
             .iter()
@@ -685,9 +703,9 @@ mod tests {
             .map(|var| PreparedEvent {
                 ti: TiRow::new(ti.row(var.row)),
                 event: EventView {
-                    values: ArrayView1::from(var.values),
-                    lags: ArrayView1::from(var.lags),
-                    weights: ArrayView1::from(var.weights),
+                    values: var.values,
+                    lags: var.lags,
+                    weights: var.weights,
                 },
                 variable_weight: var.weight,
                 metric: var.metric,
@@ -790,10 +808,42 @@ mod tests {
     }
 
     #[test]
-    fn sequential_wrap_does_not_overflow() {
-        let size = usize::MAX;
-        assert_eq!(sequential_position(size - 1, 0, size), size - 1);
-        assert_eq!(sequential_position(size - 1, 1, size), 0);
-        assert_eq!(sequential_position(size - 1, 2, size), 1);
+    fn sequential_steps_match_located_positions() {
+        for (lo, shape, strides) in [
+            (vec![2_i64], vec![7_usize], vec![1_i64]),
+            (vec![1, 2], vec![3, 4], vec![9, 1]),
+            (vec![0, 3, 1], vec![2, 3, 1], vec![40, 5, 1]),
+        ] {
+            let window = ScanWindow::new(&lo, &shape, &strides).unwrap();
+            let size = window.size();
+            for start in 0..size {
+                let stepped: Vec<_> = window.sequential(start).take(2 * size).collect();
+                let located: Vec<_> = (0..2 * size)
+                    .map(|k| window.flat_base((start + k) % size))
+                    .collect();
+                assert_eq!(stepped, located);
+            }
+        }
+    }
+
+    #[test]
+    fn random_order_is_pinned() {
+        // Changing the draws changes every random-scan simulation: update
+        // these values only on purpose.
+        assert_eq!(
+            random_scan_positions(10, 0, 10),
+            [1, 5, 6, 0, 7, 8, 4, 9, 3, 2]
+        );
+        assert_eq!(
+            random_scan_positions(1_000_000, 42, 8),
+            [784633, 231250, 285462, 4389, 654668, 241420, 405622, 296118]
+        );
+    }
+
+    #[test]
+    fn random_order_draws_only_visited_positions() {
+        let mut swapped = ScanScratch::default();
+        assert_eq!(random_positions(1000, 7, &mut swapped).take(3).count(), 3);
+        assert!(swapped.len() <= 3);
     }
 }

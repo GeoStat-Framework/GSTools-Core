@@ -538,19 +538,29 @@ pub(super) fn simulate_node(
             &mut support.weights,
         );
     }
+    // All-zero-weight events still count toward the total but are not scored;
+    // masked kernels would read them as +inf.
+    let active_weight_total: f64 = events
+        .iter()
+        .zip(variables)
+        .filter(|(event, _)| event.len() > 0)
+        .map(|(_, config)| config.weight)
+        .sum();
     let prepared: Vec<_> = events
         .iter()
         .zip(support.iter())
         .enumerate()
-        .filter(|(_, (event, _))| event.len() > 0)
+        .filter(|(_, (event, support))| {
+            event.len() > 0 && support.weights.iter().any(|&weight| weight != 0.0)
+        })
         .map(|(variable, (event, support))| {
             let config = &variables[variable];
             PreparedEvent {
                 ti: TiRow::new(ti.row(variable)),
                 event: EventView {
-                    values: ArrayView1::from(event.values.as_slice()),
-                    lags: ArrayView1::from(support.lags.as_slice()),
-                    weights: ArrayView1::from(support.weights.as_slice()),
+                    values: &event.values,
+                    lags: &support.lags,
+                    weights: &support.weights,
                 },
                 variable_weight: config.weight,
                 metric: config.metric,
@@ -559,7 +569,6 @@ pub(super) fn simulate_node(
             }
         })
         .collect();
-    let active_weight_total: f64 = prepared.iter().map(|event| event.variable_weight).sum();
 
     win_shape.clear();
     win_shape.extend(
@@ -569,12 +578,8 @@ pub(super) fn simulate_node(
             // An empty window was rejected above, so the extent is positive.
             .map(|(&lo, &hi)| (hi - lo + 1) as usize),
     );
-    let window = ScanWindow::new(
-        ArrayView1::from(win_lo.as_slice()),
-        ArrayView1::from(win_shape.as_slice()),
-        ArrayView1::from(ti_strides.as_slice()),
-    )
-    .ok_or("MPS search window is empty or exceeds the training image")?;
+    let window = ScanWindow::new(win_lo, win_shape, ti_strides)
+        .ok_or("MPS search window is empty or exceeds the training image")?;
     let win_size = window.size();
     let max_scan = 1_usize.max(win_size.min((scan_fraction * domain.size as f64) as usize));
     let start = (u_start[node] * win_size as f64) as usize;
@@ -1021,5 +1026,58 @@ mod tests {
         )
         .expect("valid variation fixture");
         assert_eq!(fields[(0, 1)], 6.0);
+    }
+
+    #[test]
+    fn zero_weight_masked_event_does_not_block_the_search() {
+        // Variable 0 has a NaN in its TI (masked) and only a hard neighbour
+        // with cond_weight 0, so its event weights are all zero. Variable 1
+        // matches only at base 3; the search must find it, not fall back.
+        let mut fields = array![[0.0, f64::NAN], [0.0, f64::NAN]];
+        let config = |cond_weight| VariableConfig {
+            n_neighbors: 1,
+            max_radius: None,
+            weight: 1.0,
+            metric: Metric::Categorical,
+            distance_power: 0.0,
+            cond_weight,
+        };
+        simulate_engine(
+            &PassInputs {
+                training: TrainingImages {
+                    rows: array![[f64::NAN, 2.0, 3.0, 4.0], [1.0, 1.0, 0.0, 5.0]].view(),
+                    shape: array![4_usize].view(),
+                    ranges: array![1.0, 1.0].view(),
+                    zones: None,
+                },
+                grid: Grid {
+                    conditioned: array![[1_u8, 0], [1, 0]].view(),
+                    shape: array![2_usize].view(),
+                    active_mask: None,
+                },
+                path: PathInputs {
+                    coords: array![[1_i64]].view(),
+                    lag_matrices: None,
+                    u_start: array![0.0].view(),
+                    u_fallback: array![[0.0]].view(),
+                    domain: array![0_i64].view(),
+                },
+                offsets: array![[-1_i64], [1_i64]].view(),
+                variables: Variables {
+                    configs: &[config(0.0), config(1.0)],
+                    penalty: Array1::<f64>::zeros(0).view(),
+                },
+                search: SearchParams {
+                    threshold: 0.0,
+                    scan_fraction: 1.0,
+                    random_scan: false,
+                    partial_boundary: false,
+                    num_threads: Some(1),
+                },
+            },
+            fields.view_mut(),
+        )
+        .expect("valid masked fixture");
+        assert_eq!(fields.column(1).to_vec(), vec![4.0, 5.0]);
     }
 }

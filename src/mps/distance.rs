@@ -1,4 +1,4 @@
-use super::scan::{normalize, Metric};
+use super::scan::{contiguous_slice, normalize, Metric};
 use super::validation::validate_block_inputs;
 use super::MpsError;
 use ndarray::{Array1, ArrayView1};
@@ -34,9 +34,9 @@ pub(super) use with_ti_row;
 /// One variable's data event: observed values, flat TI lags and node weights.
 #[derive(Clone, Copy)]
 pub(crate) struct EventView<'a> {
-    pub(crate) values: ArrayView1<'a, f64>,
-    pub(crate) lags: ArrayView1<'a, i64>,
-    pub(crate) weights: ArrayView1<'a, f64>,
+    pub(crate) values: &'a [f64],
+    pub(crate) lags: &'a [i64],
+    pub(crate) weights: &'a [f64],
 }
 
 /// Fold `term(weight, event value, TI value)` over an event in lag order.
@@ -225,13 +225,19 @@ pub(super) fn categorical_candidate_distance(
 
 /// Penalty cost $T_{s,t}$ for one flattened `ncat x ncat` matrix.
 ///
-/// Codes are read from `f64` values. A negative or out-of-range code costs
-/// `1.0`, a full mismatch.
+/// Codes are read from `f64` values. A negative, out-of-range or non-integer
+/// code costs `1.0`, a full mismatch, as under the plain categorical metric.
 #[inline]
 fn penalty_cost(penalty: &[f64], offset: usize, ncat: usize, sim_val: f64, ti_val: f64) -> f64 {
     let sim_code = sim_val as usize;
     let ti_code = ti_val as usize;
-    if sim_val < 0.0 || ti_val < 0.0 || sim_code >= ncat || ti_code >= ncat {
+    if sim_val < 0.0
+        || ti_val < 0.0
+        || sim_val.fract() != 0.0
+        || ti_val.fract() != 0.0
+        || sim_code >= ncat
+        || ti_code >= ncat
+    {
         return 1.0;
     }
     penalty[offset + sim_code * ncat + ti_code]
@@ -460,9 +466,9 @@ pub fn dist_block(inputs: &BlockInputs<'_>) -> Result<Array1<f64>, MpsError> {
     };
     validate_block_inputs(values, ti, bases, lags, weights, masked, continuous)?;
     let event = EventView {
-        values,
-        lags,
-        weights,
+        values: &contiguous_slice(values),
+        lags: &contiguous_slice(lags),
+        weights: &contiguous_slice(weights),
     };
     with_ti_row!(TiRow::new(ti), row, {
         let distances =
@@ -499,9 +505,9 @@ mod tests {
 
     fn event<'a>(values: &'a Values, lags: &'a Indices, weights: &'a Values) -> EventView<'a> {
         EventView {
-            values: values.view(),
-            lags: lags.view(),
-            weights: weights.view(),
+            values: values.as_slice().unwrap(),
+            lags: lags.as_slice().unwrap(),
+            weights: weights.as_slice().unwrap(),
         }
     }
 
@@ -786,6 +792,9 @@ mod tests {
         assert_abs_diff_eq!(penalty_cost(&penalty, 0, 2, 1.0, 1.0), 0.0);
         // out-of-range codes fall back to full mismatch 1.0 (no panic).
         assert_abs_diff_eq!(penalty_cost(&penalty, 0, 2, 5.0, 0.0), 1.0);
+        // non-integer codes are a full mismatch, not truncated to a code.
+        assert_abs_diff_eq!(penalty_cost(&penalty, 0, 2, 0.7, 0.0), 1.0);
+        assert_abs_diff_eq!(penalty_cost(&penalty, 0, 2, 1.0, 1.5), 1.0);
     }
 
     #[test]
