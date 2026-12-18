@@ -92,6 +92,7 @@ impl<'a> ScanWindow<'a> {
 
     /// Flat TI index of the centre at C-order `position` in the window.
     fn flat_base(&self, mut position: usize) -> i64 {
+        debug_assert!(position < self.size);
         let mut flat = 0_i64;
         for axis in (1..self.shape.len()).rev() {
             let extent = self.shape[axis];
@@ -823,6 +824,17 @@ mod tests {
                 assert_eq!(stepped, located);
             }
         }
+    }
+
+    #[test]
+    fn random_order_is_pinned() {
+        // Changing the draws changes every random-scan simulation: update
+        // these values only on purpose.
+        assert_eq!(random_scan_positions(10, 0, 10), [1, 5, 6, 0, 7, 8, 4, 9, 3, 2]);
+        assert_eq!(
+            random_scan_positions(1_000_000, 42, 8),
+            [784633, 231250, 285462, 4389, 654668, 241420, 405622, 296118]
+        );
     }
 
     #[test]
