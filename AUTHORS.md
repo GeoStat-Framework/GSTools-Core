@@ -14,3 +14,4 @@ and was created by following people.
 
 - Adam Reichold, Github: [@adamreichold](https://github.com/adamreichold)
 - Jeisson Leal, GitHub: [@jeilealr](https://github.com/jeilealr)
+- Stefan Klotz, Github: [@nafetsk](https://github.com/nafetsk)

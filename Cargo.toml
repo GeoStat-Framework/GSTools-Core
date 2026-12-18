@@ -33,6 +33,10 @@ pyo3 = { version = "0.28", features = ["abi3-py38", "extension-module"] }
 numpy = "0.28"
 ndarray = { version = "0.17", features = ["rayon", "approx"] }
 rayon = "1.10"
+# immutable k-d tree for the local neighborhoods (no fixed-point types, own threads)
+kiddo = { version = "6.3.2", default-features = false }
+# Cholesky for the local kriging systems (single-threaded per solve, no default features)
+faer = { version = "0.24", default-features = false, features = ["std", "linalg"] }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

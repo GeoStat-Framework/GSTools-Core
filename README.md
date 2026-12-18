@@ -13,6 +13,8 @@ This crate includes
 
 - randomization methods for the random field generation
 - the matrix operations of the kriging methods
+- local (moving-neighborhood) kriging of one or many fields at once, with
+  the Gaussian, Exponential and Spherical covariance models
 - the variogram estimation
 - the Multiple Point Statistics Direct Sampling engine, including categorical
   and continuous distances, masked training images, and deterministic
