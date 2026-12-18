@@ -28,7 +28,8 @@
 //! larger than `PIVOT_EPS` times the largest diagonal entry; e.g. two
 //! neighbors at the same position without nugget, or a drift with the same
 //! value at all neighbors) [`solve_saddle_point`] falls back to
-//! [`solve_dense`] (LU, then SVD least squares).
+//! [`solve_dense`] (SVD least squares, as the pseudo-inverse of global
+//! kriging).
 //!
 //! Entry points:
 //! * [`solve_saddle_point`] - the system given by entry functions (used by
@@ -47,15 +48,13 @@ use faer::linalg::cholesky::llt::factor::{
     cholesky_in_place, cholesky_in_place_scratch, LltRegularization,
 };
 use faer::linalg::cholesky::llt::solve::{solve_in_place, solve_in_place_scratch};
-use faer::linalg::solvers::{PartialPivLu, Solve, Svd};
+use faer::linalg::solvers::Svd;
 use faer::{Mat, MatMut, MatRef, Par};
 use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
 
-/// Relative pivot tolerance of the factorizations: a Cholesky factorization
+/// Relative pivot tolerance of the Cholesky factorizations: a factorization
 /// of `C` or `S` is rejected if a pivot `L_ii^2` is not larger than
-/// `PIVOT_EPS` times the largest diagonal entry of the matrix, and the LU of
-/// [`solve_dense`] if a pivot `|U_ii|` is not larger than `PIVOT_EPS` times
-/// the largest one.
+/// `PIVOT_EPS` times the largest diagonal entry of the matrix.
 ///
 /// The factorizations alone only fail for pivots that are `<= 0` (or
 /// exactly 0), but rounding turns the zero pivot of a singular matrix into
@@ -266,9 +265,15 @@ pub(crate) fn solve_fast(
     with_workspace(|ws| solve_cholesky_schur(ws, k, p, cov, con, rhs, x))
 }
 
-/// The fallback of [`solve_saddle_point`]: [`solve_dense`] (LU, then SVD
-/// least squares) on the full `(k + p, k + p)` matrix. Arguments as in
+/// The fallback of [`solve_saddle_point`]: [`solve_dense`] (SVD least
+/// squares) on the full `(k + p, k + p)` matrix. Arguments as in
 /// [`solve_saddle_point`].
+///
+/// The covariances (`C` and `r`) are divided by the largest diagonal entry
+/// of `C` first, so they don't depend on the unit of the data. Otherwise
+/// the relative cutoff of the SVD would depend on it: for a tiny variance,
+/// the largest singular value would come from the constraints (ones).
+/// This changes only the Lagrange multipliers, which are scaled back.
 pub(crate) fn solve_fallback(
     k: usize,
     p: usize,
@@ -278,19 +283,32 @@ pub(crate) fn solve_fallback(
     x: &mut Vec<f64>,
 ) -> Result<(), SingularSystem> {
     let n = k + p;
+    let scale = (0..k).map(|a| cov(a, a)).fold(0.0f64, f64::max);
+    let scale = if scale > 0.0 && scale.is_finite() {
+        scale
+    } else {
+        1.0
+    };
     let mut lhs = Array2::<f64>::zeros((n, n));
+    let mut b = Array1::<f64>::from_iter(rhs.iter().copied());
     for a in 0..k {
-        for b in 0..k {
-            lhs[[a, b]] = cov(a, b);
+        for c in 0..k {
+            lhs[[a, c]] = cov(a, c) / scale;
         }
         for q in 0..p {
             lhs[[a, k + q]] = con(a, q);
             lhs[[k + q, a]] = con(a, q);
         }
+        b[a] /= scale;
     }
-    let sol = solve_dense(lhs.view(), ArrayView1::from(rhs))?;
+    let sol = solve_dense(lhs.view(), b.view())?;
+    // weights unchanged, Lagrange multipliers back to the original scale
     x.clear();
-    x.extend(sol.iter().copied());
+    x.extend(
+        sol.iter()
+            .enumerate()
+            .map(|(i, &v)| if i < k { v } else { v * scale }),
+    );
     Ok(())
 }
 
@@ -322,11 +340,6 @@ pub(crate) fn solve_kriging(
     Ok(Array1::from_vec(x))
 }
 
-/// Tolerance below which an SVD singular value is treated as zero in the
-/// least-squares fallback -- analogous to NumPy `lstsq`'s default `rcond`
-/// cutoff.
-const LSTSQ_EPS: f64 = 1e-12;
-
 /// Solve the dense linear system `a @ x = b`. Pure function (takes views,
 /// returns a fresh `Array1`), so it is independently testable with plain
 /// literal matrices, unrelated to kriging.
@@ -336,14 +349,15 @@ const LSTSQ_EPS: f64 = 1e-12;
 /// solver is its fallback when that fails (e.g. two neighbors at the same
 /// position).
 ///
-/// 1. `faer`'s partial-pivoted `LU`. Accepted if every pivot `|U_ii|` is
-///    larger than `PIVOT_EPS` times the largest one and the result is
-///    finite (a rounded zero pivot of a singular matrix is not exactly 0).
-/// 2. Otherwise a least-squares solve via the SVD pseudo-inverse
-///    (`x = V S^+ U^T b`, singular values not above `LSTSQ_EPS` (1e-12) are
-///    treated as zero), as NumPy's `lstsq` in the Python prototype. It
-///    finds *a* solution for consistent rank-deficient systems and the
-///    residual-minimizing one for inconsistent ones.
+/// It solves via the SVD pseudo-inverse, `x = V S^+ U^T b`. Singular values
+/// not above `n * eps` times the largest one are treated as zero: the same
+/// relative cutoff as `scipy.linalg.pinv`, which global kriging uses. Being
+/// relative, it doesn't depend on the unit of the data. It finds the
+/// minimum-norm solution of consistent rank-deficient systems and the
+/// residual-minimizing one of inconsistent ones.
+///
+/// There is no LU first: a rounded zero pivot of a singular matrix is not
+/// exactly 0, so LU can accept a singular system and return huge weights.
 ///
 /// `Err(SingularSystem)` only if the SVD itself fails (does not converge),
 /// in practice essentially never.
@@ -356,27 +370,16 @@ pub(crate) fn solve_dense(
     assert_eq!(a.ncols(), n, "matrix must be square");
 
     let a_f = Mat::<f64>::from_fn(n, n, |r, c| a[[r, c]]);
-
-    // 1. LU with partial pivoting
-    let lu = PartialPivLu::new(a_f.as_ref());
-    let u = lu.U();
-    let u_scale = (0..n).map(|i| u[(i, i)].abs()).fold(0.0f64, f64::max);
-    if (0..n).all(|i| u[(i, i)].abs() > PIVOT_EPS * u_scale) {
-        let mut x = Mat::<f64>::from_fn(n, 1, |r, _| b[r]);
-        lu.solve_in_place(x.as_mut());
-        if x.col(0).iter().all(|v| v.is_finite()) {
-            return Ok(Array1::from_iter(x.col(0).iter().copied()));
-        }
-    }
-
-    // 2. least squares via the SVD pseudo-inverse
     let svd = Svd::new(a_f.as_ref()).map_err(|_| SingularSystem)?;
     let (u, sv, v) = (svd.U(), svd.S(), svd.V());
+    // relative cutoff, as scipy.linalg.pinv
+    let sigma_max = (0..n).map(|i| sv[i]).fold(0.0f64, f64::max);
+    let cutoff = n as f64 * f64::EPSILON * sigma_max;
     // c = S^+ U^T b
     let c: Vec<f64> = (0..n)
         .map(|i| {
             let sigma = sv[i];
-            if sigma > LSTSQ_EPS {
+            if sigma > cutoff {
                 (0..n).map(|r| u[(r, i)] * b[r]).sum::<f64>() / sigma
             } else {
                 0.0
@@ -435,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_lu_for_any_number_of_constraints() {
+    fn matches_dense_solver_for_any_number_of_constraints() {
         for p in 0..4 {
             for (k, seed) in [(5, 1), (30, 2), (170, 3)] {
                 let (lhs, rhs) = system(k, p, seed);
@@ -556,8 +559,61 @@ mod tests {
     }
 
     #[test]
-    fn solve_dense_needs_pivoting() {
-        // zero in the natural pivot position -> must swap rows to solve
+    fn solve_dense_cutoff_is_relative() {
+        // a regular system is solved exactly, however small or large its
+        // entries are (an absolute cutoff would drop them as zero)
+        for scale in [1e-20, 1.0, 1e20] {
+            let a = array![[2.0, 1.0], [1.0, 3.0]].mapv(|v| v * scale);
+            let b = array![3.0, 5.0].mapv(|v| v * scale);
+            let x = solve_dense(a.view(), b.view()).unwrap();
+            assert!((x[0] - 0.8).abs() < 1e-10, "scale {scale}");
+            assert!((x[1] - 1.4).abs() < 1e-10, "scale {scale}");
+        }
+        // a singular system: still the minimum-norm solution
+        for scale in [1e-20, 1e20] {
+            let a = array![[1.0, 2.0], [2.0, 4.0]].mapv(|v| v * scale);
+            let b = array![1.0, 2.0].mapv(|v| v * scale);
+            let x = solve_dense(a.view(), b.view()).unwrap();
+            assert!((x[0] - 0.2).abs() < 1e-8, "scale {scale}");
+            assert!((x[1] - 0.4).abs() < 1e-8, "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn fallback_scales_back_the_lagrange_multipliers() {
+        // the same system with covariances in another unit: same weights,
+        // Lagrange multipliers scaled by the unit
+        let (lhs, rhs) = system(12, 2, 3);
+        let solve = |unit: f64| {
+            let r: Vec<f64> = (0..14)
+                .map(|i| if i < 12 { rhs[i] * unit } else { rhs[i] })
+                .collect();
+            let mut x = Vec::new();
+            solve_fallback(
+                12,
+                2,
+                |a, b| lhs[[a, b]] * unit,
+                |i, q| lhs[[i, 12 + q]],
+                &r,
+                &mut x,
+            )
+            .unwrap();
+            x
+        };
+        let (x, y) = (solve(1.0), solve(1e-6));
+        for i in 0..14 {
+            let y_i = if i < 12 { y[i] } else { y[i] / 1e-6 };
+            assert!(
+                (x[i] - y_i).abs() < 1e-8 * (1.0 + x[i].abs()),
+                "{i}: {} != {y_i}",
+                x[i]
+            );
+        }
+    }
+
+    #[test]
+    fn solve_dense_with_zero_on_the_diagonal() {
+        // zero in the natural pivot position (LU would need pivoting)
         let a = array![[0.0, 1.0], [1.0, 1.0]];
         let b = array![2.0, 3.0];
         let x = solve_dense(a.view(), b.view()).unwrap();
@@ -568,10 +624,8 @@ mod tests {
     #[test]
     fn solve_dense_lstsq_fallback_finds_min_norm_solution_for_consistent_singular_system() {
         // row2 = 2 * row1, and b is consistent with that (b2 = 2*b1): the
-        // system x1 + 2*x2 = 1 has infinitely many exact solutions.  LU's
-        // pivot search hits an exact zero (row2 becomes all-zero after
-        // eliminating row1) and reports singular; the SVD fallback must
-        // not error out here -- it picks the minimum-norm one among all
+        // system x1 + 2*x2 = 1 has infinitely many exact solutions. The SVD
+        // must not error out here -- it picks the minimum-norm one among all
         // exact solutions, which (for a single constraint a.x = c) is
         // x = c * a / |a|^2 = (1, 2) / 5.
         let a = array![[1.0, 2.0], [2.0, 4.0]];

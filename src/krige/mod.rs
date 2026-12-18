@@ -9,7 +9,7 @@
 //! used by local kriging:
 //! neighbors.rs     k-d tree radius search
 //! solve.rs         linear algebra: Cholesky + Schur complement,
-//!                  dense LU / SVD fallback
+//!                  dense SVD fallback
 //!
 //! test_util.rs     test helpers, incl. the reference system builders
 //!                  build_lhs / build_rhs
@@ -42,7 +42,8 @@ pub(crate) enum KrigeError {
     /// Inconsistent array shapes or non-finite positions / radius.
     InvalidInput(String),
     /// A local system could not be solved, not even by the least-squares
-    /// fallback of [`solve_dense`] (in practice essentially unreachable).
+    /// fallback of [`solve::solve_dense`] (in practice essentially
+    /// unreachable).
     SingularSystem {
         /// index of the target point
         target_index: usize,

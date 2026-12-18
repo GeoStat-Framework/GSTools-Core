@@ -1251,16 +1251,20 @@ mod tests {
         // inverse, the duplicates share the weight: the result equals
         // kriging without the duplicates, with the mean of their values.
         // (Rounding makes the zero pivot tiny but nonzero, see PIVOT_EPS.)
-        for model in [
-            gaussian(1.0, 3.0, 0.0),
-            test_util::exponential(1.0, 3.0, 0.0),
+        // For the smooth Gaussian model, points 1e-9 apart are duplicates
+        // as well (an LU solver once gave millions there).
+        for (model, offset) in [
+            (gaussian(1.0, 3.0, 0.0), 0.0),
+            (gaussian(1.0, 3.0, 0.0), 1e-9),
+            (test_util::exponential(1.0, 3.0, 0.0), 0.0),
         ] {
             let mut rng = Lcg(7);
             let pos = Array2::from_shape_fn((2, 30), |_| rng.uniform(0.0, 10.0));
             let val = Array2::from_shape_fn((1, 30), |_| rng.uniform(-1.0, 1.0));
             let targets = Array2::from_shape_fn((2, 25), |_| rng.uniform(0.0, 10.0));
             // the first 3 points twice, the copies with values + 1
-            let dup_pos = concatenate![Axis(1), pos, pos.slice(s![.., ..3])];
+            let copies = pos.slice(s![.., ..3]).mapv(|v| v + offset);
+            let dup_pos = concatenate![Axis(1), pos, copies];
             let dup_val = concatenate![Axis(1), val, val.slice(s![.., ..3]).mapv(|v| v + 1.0)];
             let mut mean_val = val.clone();
             mean_val.slice_mut(s![.., ..3]).mapv_inplace(|v| v + 0.5);
@@ -1277,7 +1281,10 @@ mod tests {
             let reference = krige_one(&model, &pos, &mean_val, &targets, 0.0, false, FULL_RADIUS);
             for j in 0..25 {
                 let (f, f_ref) = (res.field[[0, j]], reference.field[[0, j]]);
-                assert!((f - f_ref).abs() < 1e-6, "target {j}: {f} != {f_ref}");
+                // (the Gaussian model without nugget extrapolates far, up to
+                // about 100 here, global kriging as well)
+                let tol = 1e-6 * (1.0 + f_ref.abs());
+                assert!((f - f_ref).abs() < tol, "target {j}: {f} != {f_ref}");
                 let (e, e_ref) = (error_of(&res)[[0, j]], error_of(&reference)[[0, j]]);
                 assert!((e - e_ref).abs() < 1e-6, "target {j}: {e} != {e_ref}");
             }
@@ -1495,5 +1502,41 @@ mod tests {
             assert_eq!(res.field[[f, 2]], ordinary.field[[f, 2]]);
         }
         assert_eq!(res.stats.n_without_drift, t);
+    }
+
+    #[test]
+    fn singular_systems_do_not_depend_on_the_unit() {
+        // Gaussian model without nugget, dense points and near duplicates:
+        // the fast path fails and the SVD fallback solves the systems. Its
+        // cutoff is relative, so the variance of the model (the unit of the
+        // data) doesn't matter: the same weights for every variance.
+        let mut rng = Lcg(23);
+        let pos = Array2::from_shape_fn((2, 80), |_| rng.uniform(0.0, 10.0));
+        let pos = concatenate![Axis(1), pos, pos.slice(s![.., ..5]).mapv(|v| v + 1e-9)];
+        let val = Array2::from_shape_fn((1, 85), |_| rng.uniform(-1.0, 1.0));
+        let targets = Array2::from_shape_fn((2, 20), |_| rng.uniform(0.0, 10.0));
+        let run = |var: f64| {
+            let model = gaussian(var, 3.0, 0.0);
+            let values = val.mapv(|v| v * var.sqrt());
+            krige_one(&model, &pos, &values, &targets, 0.0, false, RADIUS)
+        };
+        let reference = run(1.0);
+        for var in [1e-8, 1e-4, 1e4, 1e8] {
+            let res = run(var);
+            for j in 0..20 {
+                let (f, f_ref) = (res.field[[0, j]] / var.sqrt(), reference.field[[0, j]]);
+                // (rounding differs, which the nearly singular systems amplify)
+                let tol = 1e-6 * (1.0 + f_ref.abs());
+                assert!(
+                    (f - f_ref).abs() < tol,
+                    "var {var}, target {j}: {f} != {f_ref}"
+                );
+                let (e, e_ref) = (error_of(&res)[[0, j]] / var, error_of(&reference)[[0, j]]);
+                assert!(
+                    (e - e_ref).abs() < 1e-6,
+                    "var {var}, target {j}: {e} != {e_ref}"
+                );
+            }
+        }
     }
 }
