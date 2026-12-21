@@ -622,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn solve_dense_lstsq_fallback_finds_min_norm_solution_for_consistent_singular_system() {
+    fn solve_dense_finds_min_norm_solution_for_consistent_singular_system() {
         // row2 = 2 * row1, and b is consistent with that (b2 = 2*b1): the
         // system x1 + 2*x2 = 1 has infinitely many exact solutions. The SVD
         // must not error out here -- it picks the minimum-norm one among all
@@ -631,7 +631,7 @@ mod tests {
         let a = array![[1.0, 2.0], [2.0, 4.0]];
         let b = array![1.0, 2.0];
 
-        let x = solve_dense(a.view(), b.view()).expect("lstsq fallback should not error out");
+        let x = solve_dense(a.view(), b.view()).expect("the SVD should not error out");
 
         assert!((x[0] - 0.2).abs() < 1e-8);
         assert!((x[1] - 0.4).abs() < 1e-8);
@@ -641,10 +641,10 @@ mod tests {
     }
 
     #[test]
-    fn solve_dense_lstsq_fallback_minimizes_residual_for_inconsistent_singular_system() {
+    fn solve_dense_minimizes_residual_for_inconsistent_singular_system() {
         // Same singular `a`, but now b is *inconsistent* with row2 = 2 *
         // row1 (b2 != 2*b1): no exact solution exists. This is the case
-        // NumPy's `lstsq` (and our SVD fallback) is actually for --
+        // NumPy's `lstsq` (and the SVD of `solve_dense`) is for --
         // minimizing |a.x - b|^2. Since a = (1,2)(1,2)^T, a.x only depends
         // on s = x1 + 2*x2, and minimizing |(s,2s) - (1,3)|^2 over s gives
         // s = 1.4 (hand-derived below), with the minimum-norm x for that s
@@ -652,7 +652,7 @@ mod tests {
         let a = array![[1.0, 2.0], [2.0, 4.0]];
         let b = array![1.0, 3.0];
 
-        let x = solve_dense(a.view(), b.view()).expect("lstsq fallback should not error out");
+        let x = solve_dense(a.view(), b.view()).expect("the SVD should not error out");
 
         assert!((x[0] - 0.28).abs() < 1e-8);
         assert!((x[1] - 0.56).abs() < 1e-8);

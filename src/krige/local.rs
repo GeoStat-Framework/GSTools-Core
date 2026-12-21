@@ -1,7 +1,8 @@
 //! Local (moving-neighborhood) kriging of one or many fields.
 //!
 //! Every target point is kriged from the conditioning points within
-//! `local_radius`. Positions are assumed already isometrized (anisotropy and
+//! `local_radius`, optionally only from the nearest `max_neighbors` of them
+//! with a value in the field. Positions are assumed already isometrized (anisotropy and
 //! rotation stay on the Python side), so every distance is a plain Euclidean
 //! norm. Unlike global kriging (see [`crate::krige::global`]) every
 //! neighborhood is a different small system that needs its own solve.
@@ -93,6 +94,7 @@
 //! the check only runs in that rare case and costs nothing otherwise.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 
 use ndarray::{Array2, ArrayView1, ArrayView2, ArrayViewMut1, Axis, Zip};
 use pyo3::IntoPyObject;
@@ -271,10 +273,15 @@ pub(crate) struct LocalKrigeResult {
 /// * `unbiased` - whether to add the unbiasedness constraint
 /// * `exact` - whether to use `model.cov_nugget` on the RHS, so a target
 ///   point that coincides with a neighbor reproduces its value exactly
-/// * `local_radius` - search radius (isometrized distance); every
-///   conditioning point within this distance enters the local system
+/// * `local_radius` - search radius (isometrized distance, may be
+///   infinite); every conditioning point within this distance enters the
+///   local system
 /// * `min_neighbors` - fields with fewer available neighbors are left NaN
 ///   (values below 1 are treated as 1)
+/// * `max_neighbors` - if given, only the nearest `max_neighbors`
+///   neighbors with a value in the field enter the system (per field, so a
+///   field with missing values uses points further away). Must be at least
+///   1 and at least `min_neighbors`. `None`: no limit
 /// * `return_var` - whether to return the error (kriging variance); without
 ///   it, the error array is not allocated
 /// * `num_threads` - number of threads, `None` for rayon's global pool
@@ -309,6 +316,7 @@ pub(crate) fn calc_field_krige_local(
     exact: bool,
     local_radius: f64,
     min_neighbors: usize,
+    max_neighbors: Option<usize>,
     return_var: bool,
     num_threads: Option<usize>,
 ) -> Result<LocalKrigeResult, KrigeError> {
@@ -320,6 +328,8 @@ pub(crate) fn calc_field_krige_local(
         drift_cond,
         drift_target,
         local_radius,
+        min_neighbors,
+        max_neighbors,
     )?;
     let pnt_cnt = target_pos.ncols();
     let field_cnt = cond_val.nrows();
@@ -338,6 +348,7 @@ pub(crate) fn calc_field_krige_local(
         unbiased,
         exact,
         min_neighbors: min_neighbors.max(1),
+        max_neighbors,
         return_var,
         neighbors: &neighbors,
     };
@@ -386,6 +397,7 @@ struct Context<'a> {
     unbiased: bool,
     exact: bool,
     min_neighbors: usize,
+    max_neighbors: Option<usize>,
     return_var: bool,
     neighbors: &'a Neighbors,
 }
@@ -425,7 +437,7 @@ fn krige_target(
     let field_cnt = field_col.len();
 
     // --- once per target: neighbors (sorted by distance) -----------------
-    let (nbrs, dists) = ctx.neighbors.within(ctx.target_pos.column(j));
+    let (nbrs, dists) = find_neighbors(ctx, j);
     if nbrs.is_empty() {
         // no neighbors: the whole column stays NaN
         stats.n_skipped = field_cnt;
@@ -454,7 +466,8 @@ fn krige_target(
     // Loop over all fields, compute the availability key and either reuse weights or solve a new system.
     for t in 0..field_cnt {
         let values = ctx.cond_val.row(t);
-        let count = availability_key(values, &nbrs, &mut key);
+        let max = ctx.max_neighbors.unwrap_or(usize::MAX);
+        let count = availability_key(values, &nbrs, max, &mut key);
         if count < ctx.min_neighbors {
             stats.n_skipped += 1;
             continue;
@@ -511,15 +524,68 @@ fn krige_target(
     Ok(stats)
 }
 
-/// Set bit `i` of `key` if neighbor `i` has a finite value in this field.
+/// Neighbors of target `j` within the radius, sorted by distance:
+/// `(indices, distances)`.
+///
+/// With `max_neighbors`, only as many as the fields use: up to the
+/// `max_neighbors`-th neighbor with a value, in the field that needs the
+/// most. Without missing values, that is one query for the nearest
+/// `max_neighbors`. Otherwise the query is repeated with twice as many
+/// points until every field has `max_neighbors` values or the radius holds
+/// no more points.
+fn find_neighbors(ctx: &Context<'_>, j: usize) -> (Vec<usize>, Vec<f64>) {
+    let target = ctx.target_pos.column(j);
+    let Some(max) = ctx.max_neighbors else {
+        return ctx.neighbors.within(target);
+    };
+    let mut n = max;
+    loop {
+        let query = NonZeroUsize::new(n).expect("max_neighbors is at least 1");
+        let (mut nbrs, mut dists) = ctx.neighbors.nearest(target, query);
+        // fewer points than asked for: the radius holds no more
+        let all_found = nbrs.len() < n;
+        // neighbors used by the field that needs the most, None if a field
+        // has fewer than `max` values among them
+        let used = ctx.cond_val.rows().into_iter().try_fold(0, |used, values| {
+            let pos = nbrs
+                .iter()
+                .enumerate()
+                .filter(|&(_, &g)| values[g].is_finite())
+                .nth(max - 1)?
+                .0;
+            Some(usize::max(used, pos + 1))
+        });
+        match used {
+            Some(used) => {
+                nbrs.truncate(used);
+                dists.truncate(used);
+                return (nbrs, dists);
+            }
+            None if all_found => return (nbrs, dists),
+            None => n = n.saturating_mul(2),
+        }
+    }
+}
+
+/// Set bit `i` of `key` if neighbor `i` has a finite value in this field,
+/// for the first `max` such neighbors (the nearest, `nbrs` is sorted by
+/// distance).
 ///
 /// `key` has `ceil(k / 64)` words; bit `i % 64` of word `i / 64` belongs to
 /// local neighbor `i` (the bit order only has to be consistent, keys are
 /// never compared across targets). Returns the number of set bits.
-fn availability_key(values: ArrayView1<'_, f64>, nbrs: &[usize], key: &mut [u64]) -> usize {
+fn availability_key(
+    values: ArrayView1<'_, f64>,
+    nbrs: &[usize],
+    max: usize,
+    key: &mut [u64],
+) -> usize {
     key.fill(0);
     let mut count = 0;
     for (i, &g) in nbrs.iter().enumerate() {
+        if count == max {
+            break;
+        }
         if values[g].is_finite() {
             key[i / 64] |= 1u64 << (i % 64);
             count += 1;
@@ -671,6 +737,8 @@ fn check_input(
     drift_cond: ArrayView2<'_, f64>,
     drift_target: ArrayView2<'_, f64>,
     local_radius: f64,
+    min_neighbors: usize,
+    max_neighbors: Option<usize>,
 ) -> Result<(), KrigeError> {
     let err = |msg: String| Err(KrigeError::InvalidInput(msg));
     let (dim, n, m) = (cond_pos.nrows(), cond_pos.ncols(), target_pos.ncols());
@@ -705,9 +773,16 @@ fn check_input(
             drift_cond.nrows()
         ));
     }
-    if !(local_radius.is_finite() && local_radius >= 0.0) {
+    // infinite: all conditioning points (e.g. with max_neighbors)
+    if local_radius.is_nan() || local_radius < 0.0 {
+        return err(format!("local_radius must be >= 0, got {local_radius}"));
+    }
+    // min_neighbors below 1 counts as 1, so max_neighbors has to be >= 1
+    let min_neighbors = min_neighbors.max(1);
+    if let Some(max) = max_neighbors.filter(|&max| max < min_neighbors) {
         return err(format!(
-            "local_radius must be finite and >= 0, got {local_radius}"
+            "max_neighbors must be at least 1 and at least min_neighbors \
+             ({min_neighbors}), got {max}"
         ));
     }
     if !cond_pos
@@ -819,6 +894,17 @@ mod tests {
             min_neighbors: usize,
             num_threads: Option<usize>,
         ) -> Result<LocalKrigeResult, KrigeError> {
+            self.try_run_max(unbiased, radius, min_neighbors, None, num_threads)
+        }
+
+        fn try_run_max(
+            &self,
+            unbiased: bool,
+            radius: f64,
+            min_neighbors: usize,
+            max_neighbors: Option<usize>,
+            num_threads: Option<usize>,
+        ) -> Result<LocalKrigeResult, KrigeError> {
             calc_field_krige_local(
                 self.cond_pos.view(),
                 self.cond_val.view(),
@@ -831,6 +917,7 @@ mod tests {
                 false,
                 radius,
                 min_neighbors,
+                max_neighbors,
                 true,
                 num_threads,
             )
@@ -840,13 +927,23 @@ mod tests {
         /// target point `j`
         /// (brute force).
         fn available(&self, j: usize, t: usize, radius: f64) -> Vec<usize> {
-            (0..self.cond_pos.ncols())
-                .filter(|&i| {
-                    self.cond_val[[t, i]].is_finite()
-                        && euclidean_dist(self.cond_pos.column(i), self.target_pos.column(j))
-                            <= radius
+            self.nearest_available(j, t, radius, usize::MAX)
+        }
+
+        /// The nearest `max` of [`Self::available`], sorted by distance
+        /// (brute force).
+        fn nearest_available(&self, j: usize, t: usize, radius: f64, max: usize) -> Vec<usize> {
+            let mut found: Vec<(f64, usize)> = (0..self.cond_pos.ncols())
+                .filter(|&i| self.cond_val[[t, i]].is_finite())
+                .map(|i| {
+                    let d = euclidean_dist(self.cond_pos.column(i), self.target_pos.column(j));
+                    (d, i)
                 })
-                .collect()
+                .filter(|&(d, _)| d <= radius)
+                .collect();
+            found.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            found.truncate(max);
+            found.into_iter().map(|(_, i)| i).collect()
         }
 
         /// Independent reference for target `j` and field `t`: the system
@@ -854,7 +951,19 @@ mod tests {
         /// `build_rhs` and solved with `solve_kriging` (no cache, no
         /// sub-matrix selection). `None` without neighbors.
         fn reference(&self, j: usize, t: usize, unbiased: bool, radius: f64) -> Option<(f64, f64)> {
-            let avail = self.available(j, t, radius);
+            self.reference_max(j, t, unbiased, radius, usize::MAX)
+        }
+
+        /// [`Self::reference`] with only the nearest `max` neighbors.
+        fn reference_max(
+            &self,
+            j: usize,
+            t: usize,
+            unbiased: bool,
+            radius: f64,
+            max: usize,
+        ) -> Option<(f64, f64)> {
+            let avail = self.nearest_available(j, t, radius, max);
             if avail.is_empty() {
                 return None;
             }
@@ -944,6 +1053,7 @@ mod tests {
                 false,
                 RADIUS,
                 1,
+                None,
                 true,
                 None,
             )
@@ -1081,6 +1191,7 @@ mod tests {
             false,
             RADIUS,
             2,
+            None,
             false,
             None,
         )
@@ -1089,6 +1200,73 @@ mod tests {
         assert_eq!(error_of(&with_var).shape(), with_var.field.shape());
         assert!(same(&without_var.field, &with_var.field));
         assert_eq!(without_var.stats, with_var.stats);
+    }
+
+    #[test]
+    fn max_neighbors_matches_reference_per_field() {
+        // 30 % missing values: fields with missing values among the nearest
+        // points use points further away
+        for (unbiased, drift) in [(false, false), (true, false), (true, true)] {
+            let data = make_data(60, 25, 20, 0.3, 11);
+            let data = if drift { data } else { data.without_drift() };
+            for radius in [RADIUS, f64::INFINITY] {
+                for max in [1, 3, 8, 25] {
+                    let res = data
+                        .try_run_max(unbiased, radius, 1, Some(max), None)
+                        .unwrap();
+                    for t in 0..data.cond_val.nrows() {
+                        for j in 0..data.target_pos.ncols() {
+                            match data.reference_max(j, t, unbiased, radius, max) {
+                                Some((field, error)) => {
+                                    assert_close(res.field[[t, j]], field);
+                                    assert_close(error_of(&res)[[t, j]], error);
+                                }
+                                None => assert!(res.field[[t, j]].is_nan()),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn max_neighbors_above_the_count_changes_nothing() {
+        let data = make_data(60, 25, 20, 0.3, 12);
+        let reference = data.run(true, RADIUS, 1, None);
+        for max in [60, 1000] {
+            let res = data.try_run_max(true, RADIUS, 1, Some(max), None).unwrap();
+            assert!(same(&res.field, &reference.field), "max {max}");
+            assert!(same(error_of(&res), error_of(&reference)), "max {max}");
+            assert_eq!(res.stats, reference.stats);
+        }
+    }
+
+    #[test]
+    fn max_neighbors_reduces_the_neighborhood() {
+        // all points within the radius, but only the nearest 5 are used;
+        // max_neighbors below 1 or below min_neighbors is an error
+        let data = make_data(60, 25, 1, 0.0, 13);
+        let all = data.run(true, f64::INFINITY, 1, None);
+        let five = data
+            .try_run_max(true, f64::INFINITY, 1, Some(5), None)
+            .unwrap();
+        assert!(!same(&all.field, &five.field));
+        let too_few = data.try_run_max(true, f64::INFINITY, 6, Some(5), None);
+        assert!(matches!(too_few, Err(KrigeError::InvalidInput(_))));
+        let zero = data.try_run_max(true, f64::INFINITY, 1, Some(0), None);
+        assert!(matches!(zero, Err(KrigeError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn infinite_radius_uses_all_points() {
+        let data = make_data(40, 25, 10, 0.2, 14);
+        let full = data.run(true, FULL_RADIUS, 1, None);
+        let infinite = data.run(true, f64::INFINITY, 1, None);
+        assert!(same(&full.field, &infinite.field));
+        assert_eq!(full.stats, infinite.stats);
+        let nan = data.try_run(true, f64::NAN, 1, None);
+        assert!(matches!(nan, Err(KrigeError::InvalidInput(_))));
     }
 
     #[test]
@@ -1116,6 +1294,7 @@ mod tests {
             false,
             RADIUS,
             1,
+            None,
             true,
             None,
         );
@@ -1212,6 +1391,7 @@ mod tests {
             exact,
             radius,
             1,
+            None,
             true,
             None,
         )
@@ -1252,7 +1432,7 @@ mod tests {
         // kriging without the duplicates, with the mean of their values.
         // (Rounding makes the zero pivot tiny but nonzero, see PIVOT_EPS.)
         // For the smooth Gaussian model, points 1e-9 apart are duplicates
-        // as well (an LU solver once gave millions there).
+        // as well (the former LU step gave weights in the millions there).
         for (model, offset) in [
             (gaussian(1.0, 3.0, 0.0), 0.0),
             (gaussian(1.0, 3.0, 0.0), 1e-9),
