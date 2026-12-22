@@ -181,6 +181,10 @@ mod gstools_core {
     /// `(field, error, stats)`, the arrays with shape `(n_fields, n_targets)`.
     /// `error` is `None` if `return_var` is false (then it is not allocated).
     ///
+    /// With `max_neighbors`, every field only uses its nearest
+    /// `max_neighbors` neighbors with a value (`None`: no limit).
+    /// `local_radius` may be infinite.
+    ///
     /// A target without neighbors (or fewer than `min_neighbors`) is NaN,
     /// counted in `stats["n_skipped"]`. Fields with `<= unbiased + drift
     /// terms` neighbors, or with a drift at the target that contradicts the
@@ -193,7 +197,7 @@ mod gstools_core {
     #[pyo3(signature = (
         cond_pos, cond_val, target_pos, model, cond_err, drift_cond,
         drift_target, unbiased, exact, local_radius, min_neighbors=1,
-        return_var=true, num_threads=None
+        return_var=true, num_threads=None, max_neighbors=None
     ))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn calc_field_krige_local_py<'py>(
@@ -211,6 +215,7 @@ mod gstools_core {
         min_neighbors: usize,
         return_var: bool,
         num_threads: Option<usize>,
+        max_neighbors: Option<usize>,
     ) -> PyResult<(
         Bound<'py, PyArray2<f64>>,
         Option<Bound<'py, PyArray2<f64>>>,
@@ -228,6 +233,7 @@ mod gstools_core {
             exact,
             local_radius,
             min_neighbors,
+            max_neighbors,
             return_var,
             num_threads,
         )

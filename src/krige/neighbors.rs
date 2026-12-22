@@ -5,6 +5,8 @@
 //! 1D to 4D (e.g. 3D + time) each get their own tree. More than 4 dimensions
 //! are not supported.
 
+use std::num::NonZeroUsize;
+
 use kiddo::{ImmutableKdTree, SquaredEuclidean};
 use ndarray::{ArrayView1, ArrayView2};
 
@@ -48,6 +50,22 @@ impl Neighbors {
             Self::D4(tree) => tree.within(target),
         }
     }
+
+    /// The `n` conditioning points nearest to `target` within the radius,
+    /// sorted by distance: `(indices, distances)`. Fewer if the radius holds
+    /// fewer points.
+    pub(crate) fn nearest(
+        &self,
+        target: ArrayView1<'_, f64>,
+        n: NonZeroUsize,
+    ) -> (Vec<usize>, Vec<f64>) {
+        match self {
+            Self::D1(tree) => tree.nearest(target, n),
+            Self::D2(tree) => tree.nearest(target, n),
+            Self::D3(tree) => tree.nearest(target, n),
+            Self::D4(tree) => tree.nearest(target, n),
+        }
+    }
 }
 
 /// k-d tree for `K`-dimensional points (items are the column indices).
@@ -75,6 +93,17 @@ impl<const K: usize> Tree<K> {
         self.tree
             .query(&point::<K>(target))
             .within::<SquaredEuclidean<f64>>(self.radius_sq)
+            .execute()
+            .into_iter()
+            .map(|nb| (nb.item as usize, nb.distance.sqrt()))
+            .unzip()
+    }
+
+    fn nearest(&self, target: ArrayView1<'_, f64>, n: NonZeroUsize) -> (Vec<usize>, Vec<f64>) {
+        self.tree
+            .query(&point::<K>(target))
+            .nearest_n::<SquaredEuclidean<f64>>(n)
+            .within(self.radius_sq)
             .execute()
             .into_iter()
             .map(|nb| (nb.item as usize, nb.distance.sqrt()))
@@ -124,6 +153,25 @@ mod tests {
     }
 
     #[test]
+    fn nearest_are_the_first_points_within_the_radius() {
+        let mut rng = Lcg(4);
+        for dim in 1..=4 {
+            let cond_pos = Array2::from_shape_fn((dim, 300), |_| rng.uniform(0.0, 10.0));
+            for radius in [2.0, f64::INFINITY] {
+                let nb = Neighbors::new(cond_pos.view(), radius).unwrap();
+                for n in [1, 5, 40, 1000] {
+                    let target = Array1::from_shape_fn(dim, |_| rng.uniform(-1.0, 11.0));
+                    let (idx, dist) = nb.nearest(target.view(), NonZeroUsize::new(n).unwrap());
+                    let mut all = brute_force(&cond_pos, &target, radius);
+                    all.truncate(n);
+                    assert_eq!(idx, all, "dim {dim}, radius {radius}, n {n}");
+                    assert!(dist.windows(2).all(|w| w[0] <= w[1]), "sorted by distance");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn radius_is_inclusive() {
         // points at exactly the radius belong to the neighborhood
         let cond_pos = array![[0.0, 3.0, 3.0 + 1e-9], [0.0, 4.0, 4.0]];
@@ -131,6 +179,8 @@ mod tests {
         let (idx, dist) = nb.within(array![0.0, 0.0].view());
         assert_eq!(idx, vec![0, 1]);
         assert_eq!(dist, vec![0.0, 5.0]);
+        let (idx, _) = nb.nearest(array![0.0, 0.0].view(), NonZeroUsize::new(3).unwrap());
+        assert_eq!(idx, vec![0, 1]);
     }
 
     #[test]
